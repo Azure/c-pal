@@ -4,7 +4,7 @@
 
 mocked_new_delete replaces the global C++ `operator new` and `operator delete` so that unit tests can make C++ allocations fail through a umock-c mock. Tests opt in by linking `c_pal_mocked_new_delete`; linking `c_pal` alone does not replace the operators.
 
-mocked_new_delete starts disabled; `mocked_new_delete_enable` enables it and `mocked_new_delete_disable` disables it. While mocked_new_delete is enabled, `operator new` calls `mocked_new_delete_malloc` while holding an exclusive lock, because umock-c is not thread-safe; otherwise it calls `gballoc_hl_malloc`. `operator delete` always calls `gballoc_hl_free`.
+mocked_new_delete starts disabled; `mocked_new_delete_enable` enables it and `mocked_new_delete_disable` disables it. While mocked_new_delete is enabled, `operator new` calls `mocked_new_delete_malloc` while holding an exclusive lock, because umock-c is not thread-safe; otherwise it calls `gballoc_hl_malloc`. `operator delete` always calls `gballoc_hl_free`. Test suites that call `mocked_new_delete_enable` must not mock `c_pal/srw_lock.h` or `c_pal/gballoc_hl.h`, because the replaced operators call those functions directly.
 
 ## Exposed API
 
@@ -26,7 +26,7 @@ void mocked_new_delete_unlock(void);
 int mocked_new_delete_enable(void);
 ```
 
-`mocked_new_delete_enable` routes subsequent `operator new` calls to `mocked_new_delete_malloc`.
+`mocked_new_delete_enable` routes subsequent `operator new` calls to `mocked_new_delete_malloc`. Call it after `umock_c_init`, while no other thread allocates.
 
 **SRS_MOCKED_NEW_DELETE_16_001: [** If mocked_new_delete is already enabled, `mocked_new_delete_enable` shall return `0`. **]**
 
@@ -46,7 +46,7 @@ int mocked_new_delete_enable(void);
 void mocked_new_delete_disable(void);
 ```
 
-`mocked_new_delete_disable` routes subsequent `operator new` calls back to `gballoc_hl_malloc`.
+`mocked_new_delete_disable` routes subsequent `operator new` calls back to `gballoc_hl_malloc`. Call it before `umock_c_deinit`, while no other thread allocates.
 
 **SRS_MOCKED_NEW_DELETE_16_007: [** If mocked_new_delete is disabled, `mocked_new_delete_disable` shall return. **]**
 
