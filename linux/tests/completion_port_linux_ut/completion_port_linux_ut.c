@@ -5,6 +5,8 @@
 
 #define TEST_SOCKET_ENTRY_BUCKET_COUNT          256
 #define TEST_MAX_CAPTURED_EPOLL_CTL_CALLS       16
+// no test needs more worker loop iterations, more means the worker missed its exit expectation and would loop forever
+#define TEST_MAX_EPOLL_WAIT_CALLS               8
 
 #define TEST_RECEIVE_EPOLL_OP                   (EPOLLIN | EPOLLRDHUP | EPOLLONESHOT)
 #define TEST_NOTIFY_IN_EPOLL_OP                 EPOLLIN
@@ -38,6 +40,11 @@ typedef struct CAPTURED_EPOLL_CTL_CALL_TAG
 static CAPTURED_EPOLL_CTL_CALL g_captured_epoll_ctl_calls[TEST_MAX_CAPTURED_EPOLL_CTL_CALLS];
 static uint32_t g_captured_epoll_ctl_call_count;
 
+// when not 0, the next mocked_epoll_ctl call sets errno to this value
+static int g_epoll_ctl_next_errno;
+
+static uint32_t g_epoll_wait_call_count;
+
 // when set, the next mocked_epoll_wait call removes this socket, simulating a completion_port_remove on another thread
 // that runs after epoll_wait returned and before the worker processes the returned events
 static COMPLETION_PORT_HANDLE g_remove_during_epoll_wait_completion_port;
@@ -47,6 +54,24 @@ static SOCKET_HANDLE g_remove_during_epoll_wait_socket;
 // that runs while the worker executes an event callback of that socket
 static COMPLETION_PORT_HANDLE g_remove_during_callback_completion_port;
 static SOCKET_HANDLE g_remove_during_callback_socket;
+
+// when true, InterlockedHL_WaitForValue returns at once, simulating a completion_port_remove on another thread that waits until
+// the worker finished the callbacks it executes (a real wait would block the single test thread forever)
+static bool g_simulate_wait_for_executing_callbacks;
+
+static INTERLOCKED_HL_RESULT my_InterlockedHL_WaitForValue(int32_t volatile_atomic* address_to_check, int32_t value_to_wait, uint32_t timeout_ms)
+{
+    INTERLOCKED_HL_RESULT result;
+    if (g_simulate_wait_for_executing_callbacks)
+    {
+        result = INTERLOCKED_HL_OK;
+    }
+    else
+    {
+        result = real_InterlockedHL_WaitForValue(address_to_check, value_to_wait, timeout_ms);
+    }
+    return result;
+}
 
 THREADAPI_RESULT my_ThreadAPI_Create(THREAD_HANDLE* threadHandle, THREAD_START_FUNC func, void* arg)
 {
@@ -75,6 +100,11 @@ static void on_umock_c_error(UMOCK_C_ERROR_CODE error_code)
 MOCK_FUNCTION_WITH_CODE(, int, mocked_epoll_create, int, __size)
 MOCK_FUNCTION_END(g_test_epoll)
 MOCK_FUNCTION_WITH_CODE(, int, mocked_epoll_ctl, int, epfd, int, op, int, fd, struct epoll_event*, event)
+    if (g_epoll_ctl_next_errno != 0)
+    {
+        errno = g_epoll_ctl_next_errno;
+        g_epoll_ctl_next_errno = 0;
+    }
     if (g_captured_epoll_ctl_call_count < TEST_MAX_CAPTURED_EPOLL_CTL_CALLS)
     {
         g_captured_epoll_ctl_calls[g_captured_epoll_ctl_call_count].op = op;
@@ -85,6 +115,11 @@ MOCK_FUNCTION_WITH_CODE(, int, mocked_epoll_ctl, int, epfd, int, op, int, fd, st
     }
 MOCK_FUNCTION_END(0)
 MOCK_FUNCTION_WITH_CODE(, int, mocked_epoll_wait, int, epfd, struct epoll_event*, events, int, maxevents, int, timeout)
+    g_epoll_wait_call_count++;
+    if (g_epoll_wait_call_count > TEST_MAX_EPOLL_WAIT_CALLS)
+    {
+        ASSERT_FAIL("epoll_worker_func did not exit, expected calls: %s, actual calls: %s", umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    }
     if (g_remove_during_epoll_wait_completion_port != NULL)
     {
         COMPLETION_PORT_HANDLE completion_port = g_remove_during_epoll_wait_completion_port;
@@ -266,6 +301,7 @@ TEST_SUITE_INITIALIZE(suite_init)
 
     REGISTER_INTERLOCKED_GLOBAL_MOCK_HOOK();
     REGISTER_INTERLOCKED_HL_GLOBAL_MOCK_HOOK();
+    REGISTER_GLOBAL_MOCK_HOOK(InterlockedHL_WaitForValue, my_InterlockedHL_WaitForValue);
 
     REGISTER_GBALLOC_HL_GLOBAL_MOCK_HOOK();
     REGISTER_GLOBAL_MOCK_FAIL_RETURN(malloc, NULL);
@@ -297,10 +333,13 @@ TEST_FUNCTION_INITIALIZE(init)
     umock_c_negative_tests_init();
     errno = 0;
     g_captured_epoll_ctl_call_count = 0;
+    g_epoll_ctl_next_errno = 0;
+    g_epoll_wait_call_count = 0;
     g_remove_during_epoll_wait_completion_port = NULL;
     g_remove_during_epoll_wait_socket = INVALID_SOCKET;
     g_remove_during_callback_completion_port = NULL;
     g_remove_during_callback_socket = INVALID_SOCKET;
+    g_simulate_wait_for_executing_callbacks = false;
 }
 
 TEST_FUNCTION_CLEANUP(cleanup)
@@ -730,7 +769,7 @@ TEST_FUNCTION(completion_port_add_fail)
     completion_port_dec_ref(port_handle);
 }
 
-// Tests_SRS_COMPLETION_PORT_LINUX_01_011: [ If epoll_ctl with EPOLL_CTL_ADD fails, completion_port_add shall remove the new socket entry from the socket entry lookup and free it. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_011: [ If epoll_ctl with EPOLL_CTL_ADD fails for a socket entry allocated by this call, completion_port_add shall remove the socket entry from the socket entry lookup and free it. ]
 // Tests_SRS_COMPLETION_PORT_LINUX_01_013: [ If queueing the operation fails, completion_port_add shall free the pending operation. ]
 // Tests_SRS_COMPLETION_PORT_LINUX_11_027: [ If any error occurs, completion_port_add shall fail and return a non-zero value. ]
 TEST_FUNCTION(when_epoll_ctl_ADD_fails_then_completion_port_add_frees_the_socket_entry_and_the_operation)
@@ -767,6 +806,7 @@ TEST_FUNCTION(when_epoll_ctl_ADD_fails_then_completion_port_add_frees_the_socket
     completion_port_dec_ref(port_handle);
 }
 
+// Tests_SRS_COMPLETION_PORT_LINUX_01_040: [ If epoll_ctl with EPOLL_CTL_MOD fails with an error other than ENOENT, completion_port_add shall leave the pending operations of the socket entry queued. ]
 // Tests_SRS_COMPLETION_PORT_LINUX_01_013: [ If queueing the operation fails, completion_port_add shall free the pending operation. ]
 // Tests_SRS_COMPLETION_PORT_LINUX_11_027: [ If any error occurs, completion_port_add shall fail and return a non-zero value. ]
 TEST_FUNCTION(when_epoll_ctl_MOD_fails_then_completion_port_add_does_not_queue_the_operation)
@@ -782,6 +822,7 @@ TEST_FUNCTION(when_epoll_ctl_MOD_fails_then_completion_port_add_does_not_queue_t
     STRICT_EXPECTED_CALL(free(IGNORED_ARG)); // operation
     STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
     STRICT_EXPECTED_CALL(wake_by_address_single(IGNORED_ARG));
+    g_epoll_ctl_next_errno = EINVAL;
 
     //act
     int result = completion_port_add(port_handle, TEST_SEND_EPOLL_OP, test_socket, test_port_event_complete, test_callback_ctx_2);
@@ -799,6 +840,101 @@ TEST_FUNCTION(when_epoll_ctl_MOD_fails_then_completion_port_add_does_not_queue_t
     setup_completion_port_remove_end_expectations();
     completion_port_remove(port_handle, test_socket);
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    // cleanup
+    completion_port_dec_ref(port_handle);
+}
+
+// Tests_SRS_COMPLETION_PORT_LINUX_01_036: [ If epoll_ctl with EPOLL_CTL_MOD fails with ENOENT, completion_port_add shall take all pending operations off the queues of the socket entry. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_037: [ If epoll_ctl with EPOLL_CTL_MOD fails with ENOENT, completion_port_add shall mark the socket entry as not registered in epoll. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_038: [ If epoll_ctl with EPOLL_CTL_MOD fails with ENOENT, completion_port_add shall call epoll_ctl with EPOLL_CTL_ADD, the epoll interest of the new operation only and the socket entry as data.ptr. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_041: [ After releasing the completion port lock, completion_port_add shall call the event_callback of every operation it took off the queues because of ENOENT with COMPLETION_PORT_EPOLL_ABANDONED. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_042: [ completion_port_add shall free every operation it abandoned. ]
+TEST_FUNCTION(when_epoll_ctl_MOD_fails_with_ENOENT_then_completion_port_add_abandons_the_stale_operations_and_registers_the_socket_again)
+{
+    //arrange
+    // the socket was closed without completion_port_remove and a new socket got the same descriptor
+    COMPLETION_PORT_HANDLE port_handle = create_completion_port();
+    void* socket_entry = add_operation(port_handle, TEST_RECEIVE_EPOLL_OP, test_socket, test_callback_ctx);
+    (void)add_operation(port_handle, TEST_SEND_EPOLL_OP, test_socket, test_callback_ctx_2);
+
+    setup_completion_port_add_begin_expectations();
+    STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_MOD, test_socket, IGNORED_ARG))
+        .SetReturn(-1);
+    STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_ADD, test_socket, IGNORED_ARG));
+    setup_unlock_expectations();
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx, COMPLETION_PORT_EPOLL_ABANDONED));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx_2, COMPLETION_PORT_EPOLL_ABANDONED));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(wake_by_address_single(IGNORED_ARG));
+    g_epoll_ctl_next_errno = ENOENT;
+
+    //act
+    int result = completion_port_add(port_handle, TEST_RECEIVE_EPOLL_OP, test_socket, test_port_event_complete, test_callback_ctx_3);
+
+    //assert
+    ASSERT_ARE_EQUAL(int, 0, result);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    ASSERT_ARE_EQUAL(uint32_t, 4, g_captured_epoll_ctl_call_count);
+    assert_captured_epoll_ctl_call(2, EPOLL_CTL_MOD, test_socket, TEST_INBOUND_AND_OUTBOUND_INTEREST, socket_entry);
+    assert_captured_epoll_ctl_call(3, EPOLL_CTL_ADD, test_socket, TEST_INBOUND_INTEREST, socket_entry);
+
+    // only the new operation is pending, the stale ones are not abandoned a second time
+    umock_c_reset_all_calls();
+    setup_completion_port_remove_begin_expectations(test_socket);
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx_3, COMPLETION_PORT_EPOLL_ABANDONED));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    setup_completion_port_remove_retire_expectations();
+    setup_completion_port_remove_end_expectations();
+    completion_port_remove(port_handle, test_socket);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    // cleanup
+    completion_port_dec_ref(port_handle);
+}
+
+// Tests_SRS_COMPLETION_PORT_LINUX_01_038: [ If epoll_ctl with EPOLL_CTL_MOD fails with ENOENT, completion_port_add shall call epoll_ctl with EPOLL_CTL_ADD, the epoll interest of the new operation only and the socket entry as data.ptr. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_039: [ If epoll_ctl with EPOLL_CTL_ADD fails for a socket entry that existed before the call, completion_port_add shall keep the socket entry in the socket entry lookup. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_041: [ After releasing the completion port lock, completion_port_add shall call the event_callback of every operation it took off the queues because of ENOENT with COMPLETION_PORT_EPOLL_ABANDONED. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_11_027: [ If any error occurs, completion_port_add shall fail and return a non-zero value. ]
+TEST_FUNCTION(when_EPOLL_CTL_ADD_fails_after_ENOENT_then_completion_port_add_fails_and_keeps_the_socket_entry)
+{
+    //arrange
+    COMPLETION_PORT_HANDLE port_handle = create_completion_port();
+    void* socket_entry = add_operation(port_handle, TEST_RECEIVE_EPOLL_OP, test_socket, test_callback_ctx);
+
+    setup_completion_port_add_begin_expectations();
+    STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_MOD, test_socket, IGNORED_ARG))
+        .SetReturn(-1);
+    STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_ADD, test_socket, IGNORED_ARG))
+        .SetReturn(-1);
+    setup_unlock_expectations();
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx, COMPLETION_PORT_EPOLL_ABANDONED));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG)); // stale operation
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG)); // new operation
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(wake_by_address_single(IGNORED_ARG));
+    g_epoll_ctl_next_errno = ENOENT;
+
+    //act
+    int result = completion_port_add(port_handle, TEST_SEND_EPOLL_OP, test_socket, test_port_event_complete, test_callback_ctx_2);
+
+    //assert
+    ASSERT_ARE_NOT_EQUAL(int, 0, result);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    ASSERT_ARE_EQUAL(uint32_t, 3, g_captured_epoll_ctl_call_count);
+    assert_captured_epoll_ctl_call(2, EPOLL_CTL_ADD, test_socket, TEST_OUTBOUND_INTEREST, socket_entry);
+
+    // the socket entry was kept and is not registered: the next operation registers it with EPOLL_CTL_ADD without allocating a socket entry
+    umock_c_reset_all_calls();
+    setup_completion_port_add_begin_expectations();
+    STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_ADD, test_socket, IGNORED_ARG));
+    setup_completion_port_add_end_expectations();
+    ASSERT_ARE_EQUAL(int, 0, completion_port_add(port_handle, TEST_RECEIVE_EPOLL_OP, test_socket, test_port_event_complete, test_callback_ctx_3));
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    assert_captured_epoll_ctl_call(3, EPOLL_CTL_ADD, test_socket, TEST_INBOUND_INTEREST, socket_entry);
 
     // cleanup
     completion_port_dec_ref(port_handle);
@@ -933,6 +1069,7 @@ TEST_FUNCTION(when_completion_port_remove_runs_while_the_worker_executes_a_callb
     (void)add_operation(port_handle, TEST_SEND_EPOLL_OP, test_socket, test_callback_ctx_2);
     g_remove_during_callback_completion_port = port_handle;
     g_remove_during_callback_socket = test_socket;
+    g_simulate_wait_for_executing_callbacks = true;
 
     struct epoll_event events[1];
     set_event(&events[0], EPOLLIN, socket_entry);
@@ -940,8 +1077,8 @@ TEST_FUNCTION(when_completion_port_remove_runs_while_the_worker_executes_a_callb
     setup_free_retired_socket_entries_expectations();
     setup_epoll_wait_expectations(events, 1);
     setup_lock_expectations();
-    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_MOD, test_socket, IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     setup_unlock_expectations();
     STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx, COMPLETION_PORT_EPOLL_EPOLLIN));
     // completion_port_remove from another thread, while the inbound callback executes
@@ -949,8 +1086,7 @@ TEST_FUNCTION(when_completion_port_remove_runs_while_the_worker_executes_a_callb
     STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx_2, COMPLETION_PORT_EPOLL_ABANDONED));
     STRICT_EXPECTED_CALL(free(IGNORED_ARG));
     // the inbound callback is still executing, a real wait would block until the worker finishes it
-    STRICT_EXPECTED_CALL(InterlockedHL_WaitForValue(IGNORED_ARG, 0, UINT32_MAX))
-        .SetReturn(INTERLOCKED_HL_OK);
+    STRICT_EXPECTED_CALL(InterlockedHL_WaitForValue(IGNORED_ARG, 0, UINT32_MAX));
     setup_lock_expectations();
     setup_unlock_expectations();
     setup_completion_port_remove_end_expectations();
@@ -1281,8 +1417,8 @@ TEST_FUNCTION(when_an_outbound_operation_remains_pending_then_epoll_worker_func_
     setup_free_retired_socket_entries_expectations();
     setup_epoll_wait_expectations(events, 1);
     setup_lock_expectations();
-    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_MOD, test_socket, IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     setup_unlock_expectations();
     STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx, COMPLETION_PORT_EPOLL_EPOLLIN));
     STRICT_EXPECTED_CALL(free(IGNORED_ARG));
@@ -1317,8 +1453,8 @@ TEST_FUNCTION(when_two_outbound_operations_are_pending_then_epoll_worker_func_co
     setup_free_retired_socket_entries_expectations();
     setup_epoll_wait_expectations(events, 1);
     setup_lock_expectations();
-    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_MOD, test_socket, IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     setup_unlock_expectations();
     STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx, COMPLETION_PORT_EPOLL_EPOLLOUT));
     STRICT_EXPECTED_CALL(free(IGNORED_ARG));
@@ -1372,6 +1508,139 @@ TEST_FUNCTION(when_event_matches_no_pending_operation_then_epoll_worker_func_onl
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
     ASSERT_ARE_EQUAL(uint32_t, 2, g_captured_epoll_ctl_call_count);
     assert_captured_epoll_ctl_call(1, EPOLL_CTL_MOD, test_socket, TEST_OUTBOUND_INTEREST, socket_entry);
+
+    // cleanup
+    completion_port_dec_ref(port_handle);
+}
+
+// Tests_SRS_COMPLETION_PORT_LINUX_01_043: [ If re-arming the socket fails, epoll_worker_func shall take all pending operations off the queues of the socket entry. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_027: [ If an operation was removed from a queue, epoll_worker_func shall increment the executing callback count of the socket entry. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_044: [ epoll_worker_func shall call the event_callback of every operation it took off the queues because re-arming failed with COMPLETION_PORT_EPOLL_ERROR. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_034: [ epoll_worker_func shall free the removed operations after calling their event_callback. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_035: [ After calling the event callbacks, epoll_worker_func shall decrement the executing callback count of the socket entry by calling InterlockedHL_DecrementAndWake. ]
+TEST_FUNCTION(when_re_arming_fails_then_epoll_worker_func_completes_the_pending_operations_with_ERROR)
+{
+    //arrange
+    COMPLETION_PORT_HANDLE port_handle = create_completion_port();
+    void* socket_entry = add_operation(port_handle, TEST_RECEIVE_EPOLL_OP, test_socket, test_callback_ctx);
+    (void)add_operation(port_handle, TEST_SEND_EPOLL_OP, test_socket, test_callback_ctx_2);
+    (void)add_operation(port_handle, TEST_SEND_EPOLL_OP, test_socket, test_callback_ctx_3);
+
+    struct epoll_event events[1];
+    set_event(&events[0], EPOLLIN, socket_entry);
+
+    setup_free_retired_socket_entries_expectations();
+    setup_epoll_wait_expectations(events, 1);
+    setup_lock_expectations();
+    STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_MOD, test_socket, IGNORED_ARG))
+        .SetReturn(-1);
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    setup_unlock_expectations();
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx, COMPLETION_PORT_EPOLL_EPOLLIN));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx_2, COMPLETION_PORT_EPOLL_ERROR));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx_3, COMPLETION_PORT_EPOLL_ERROR));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(InterlockedHL_DecrementAndWake(IGNORED_ARG));
+    setup_worker_exit_expectations();
+
+    //act
+    g_saved_worker_thread_func(g_saved_worker_thread_func_context);
+
+    //assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    assert_captured_epoll_ctl_call(3, EPOLL_CTL_MOD, test_socket, TEST_OUTBOUND_INTEREST, socket_entry);
+
+    // nothing is left for completion_port_remove to abandon
+    umock_c_reset_all_calls();
+    setup_completion_port_remove_begin_expectations(test_socket);
+    setup_completion_port_remove_retire_expectations();
+    setup_completion_port_remove_end_expectations();
+    completion_port_remove(port_handle, test_socket);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    // cleanup
+    completion_port_dec_ref(port_handle);
+}
+
+// Tests_SRS_COMPLETION_PORT_LINUX_01_043: [ If re-arming the socket fails, epoll_worker_func shall take all pending operations off the queues of the socket entry. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_027: [ If an operation was removed from a queue, epoll_worker_func shall increment the executing callback count of the socket entry. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_044: [ epoll_worker_func shall call the event_callback of every operation it took off the queues because re-arming failed with COMPLETION_PORT_EPOLL_ERROR. ]
+TEST_FUNCTION(when_re_arming_fails_after_an_event_that_matched_no_operation_then_epoll_worker_func_completes_the_pending_operations_with_ERROR)
+{
+    //arrange
+    COMPLETION_PORT_HANDLE port_handle = create_completion_port();
+    void* socket_entry = add_operation(port_handle, TEST_SEND_EPOLL_OP, test_socket, test_callback_ctx);
+
+    struct epoll_event events[1];
+    set_event(&events[0], EPOLLIN, socket_entry);
+
+    setup_free_retired_socket_entries_expectations();
+    setup_epoll_wait_expectations(events, 1);
+    setup_lock_expectations();
+    STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_MOD, test_socket, IGNORED_ARG))
+        .SetReturn(-1);
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    setup_unlock_expectations();
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx, COMPLETION_PORT_EPOLL_ERROR));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(InterlockedHL_DecrementAndWake(IGNORED_ARG));
+    setup_worker_exit_expectations();
+
+    //act
+    g_saved_worker_thread_func(g_saved_worker_thread_func_context);
+
+    //assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    // cleanup
+    completion_port_dec_ref(port_handle);
+}
+
+// Tests_SRS_COMPLETION_PORT_LINUX_11_039: [ If the event_callback is currently executing, completion_port_remove shall wait for the event_callback function to finish before completing. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_043: [ If re-arming the socket fails, epoll_worker_func shall take all pending operations off the queues of the socket entry. ]
+// Tests_SRS_COMPLETION_PORT_LINUX_01_044: [ epoll_worker_func shall call the event_callback of every operation it took off the queues because re-arming failed with COMPLETION_PORT_EPOLL_ERROR. ]
+TEST_FUNCTION(when_completion_port_remove_runs_while_the_worker_fails_the_pending_operations_then_it_does_not_abandon_them)
+{
+    //arrange
+    COMPLETION_PORT_HANDLE port_handle = create_completion_port();
+    void* socket_entry = add_operation(port_handle, TEST_SEND_EPOLL_OP, test_socket, test_callback_ctx);
+    (void)add_operation(port_handle, TEST_RECEIVE_EPOLL_OP, test_socket, test_callback_ctx_2);
+    g_remove_during_callback_completion_port = port_handle;
+    g_remove_during_callback_socket = test_socket;
+    g_simulate_wait_for_executing_callbacks = true;
+
+    struct epoll_event events[1];
+    set_event(&events[0], EPOLLOUT, socket_entry);
+
+    setup_free_retired_socket_entries_expectations();
+    setup_epoll_wait_expectations(events, 1);
+    setup_lock_expectations();
+    STRICT_EXPECTED_CALL(mocked_epoll_ctl(g_test_epoll, EPOLL_CTL_MOD, test_socket, IGNORED_ARG))
+        .SetReturn(-1);
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    setup_unlock_expectations();
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx, COMPLETION_PORT_EPOLL_EPOLLOUT));
+    // completion_port_remove from another thread, while the worker executes the callbacks: nothing is left to abandon
+    setup_completion_port_remove_begin_expectations(test_socket);
+    // the failed operation is counted as executing, a real wait would block until the worker completed it
+    STRICT_EXPECTED_CALL(InterlockedHL_WaitForValue(IGNORED_ARG, 0, UINT32_MAX));
+    setup_lock_expectations();
+    setup_unlock_expectations();
+    setup_completion_port_remove_end_expectations();
+    // back on the worker
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(test_port_event_complete(test_callback_ctx_2, COMPLETION_PORT_EPOLL_ERROR));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(InterlockedHL_DecrementAndWake(IGNORED_ARG));
+    setup_worker_exit_expectations();
+
+    //act
+    g_saved_worker_thread_func(g_saved_worker_thread_func_context);
+
+    //assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 
     // cleanup
     completion_port_dec_ref(port_handle);

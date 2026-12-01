@@ -6,6 +6,7 @@
 #define COMPLETION_PORT_LINUX_UT_PCH_H
 
 #include <stdlib.h>
+#include <stdbool.h>
 #include <inttypes.h>
 #include <sys/epoll.h>
 #include <errno.h>

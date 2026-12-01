@@ -134,6 +134,38 @@ static COMPLETION_PORT_OPERATION* internal_completion_port_pop_operation(COMPLET
     return result;
 }
 
+// Takes all the pending operations off the queues of socket_entry and returns them as one list, inbound operations first
+static COMPLETION_PORT_OPERATION* internal_completion_port_take_all_operations(SOCKET_ENTRY* socket_entry)
+{
+    COMPLETION_PORT_OPERATION* result;
+    if (socket_entry->inbound_operations.head == NULL)
+    {
+        result = socket_entry->outbound_operations.head;
+    }
+    else
+    {
+        result = socket_entry->inbound_operations.head;
+        socket_entry->inbound_operations.tail->next = socket_entry->outbound_operations.head;
+    }
+    socket_entry->inbound_operations.head = NULL;
+    socket_entry->inbound_operations.tail = NULL;
+    socket_entry->outbound_operations.head = NULL;
+    socket_entry->outbound_operations.tail = NULL;
+    return result;
+}
+
+// Calls the event_callback of every operation in the list with action, then frees the operation
+static void internal_completion_port_complete_operations(COMPLETION_PORT_OPERATION* operation, COMPLETION_PORT_EPOLL_ACTION action)
+{
+    while (operation != NULL)
+    {
+        COMPLETION_PORT_OPERATION* next_operation = operation->next;
+        operation->event_callback(operation->event_callback_ctx, action);
+        free(operation);
+        operation = next_operation;
+    }
+}
+
 static void internal_completion_port_free_operations(COMPLETION_PORT_OPERATION* operation)
 {
     while (operation != NULL)
@@ -190,12 +222,16 @@ static uint32_t internal_completion_port_get_epoll_interest(bool has_inbound_ope
     return result;
 }
 
-// Must be called while holding the completion port lock
-static int internal_completion_port_queue_operation(COMPLETION_PORT* completion_port, SOCKET_HANDLE socket, COMPLETION_PORT_OPERATION* operation)
+// Must be called while holding the completion port lock.
+// On return *stale_operations holds the operations of a closed socket that the caller has to abandon after releasing the lock.
+static int internal_completion_port_queue_operation(COMPLETION_PORT* completion_port, SOCKET_HANDLE socket, COMPLETION_PORT_OPERATION* operation, COMPLETION_PORT_OPERATION** stale_operations)
 {
     int result;
     SOCKET_ENTRY** socket_entry_link = internal_completion_port_find_socket_entry(completion_port, socket);
     SOCKET_ENTRY* socket_entry = *socket_entry_link;
+    bool is_new_socket_entry = false;
+
+    *stale_operations = NULL;
 
     if (socket_entry == NULL)
     {
@@ -217,6 +253,7 @@ static int internal_completion_port_queue_operation(COMPLETION_PORT* completion_
             socket_entry->outbound_operations.tail = NULL;
             (void)interlocked_exchange(&socket_entry->executing_callback_count, 0);
             *socket_entry_link = socket_entry;
+            is_new_socket_entry = true;
         }
     }
     else
@@ -242,6 +279,28 @@ static int internal_completion_port_queue_operation(COMPLETION_PORT* completion_
         {
             // Codes_SRS_COMPLETION_PORT_LINUX_01_008: [ If the socket entry is registered in epoll, completion_port_add shall call epoll_ctl with EPOLL_CTL_MOD, the epoll interest of the socket entry including the new operation and the socket entry as data.ptr. ]
             epoll_ctl_result = epoll_ctl(completion_port->epoll, EPOLL_CTL_MOD, socket, &epoll_registration);
+            if ((epoll_ctl_result != 0) && (errno == ENOENT))
+            {
+                // The socket was closed without completion_port_remove and its descriptor is reused: the kernel dropped the
+                // registration, so the pending operations belong to the closed socket. The socket entry is kept because it is
+                // still the lookup entry for the descriptor and an epoll_wait batch that is being processed may reference it.
+                LogWarning("socket=%" PRI_SOCKET " is no longer registered in epoll, abandoning the operations of the closed socket", socket);
+
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_036: [ If epoll_ctl with EPOLL_CTL_MOD fails with ENOENT, completion_port_add shall take all pending operations off the queues of the socket entry. ]
+                *stale_operations = internal_completion_port_take_all_operations(socket_entry);
+
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_037: [ If epoll_ctl with EPOLL_CTL_MOD fails with ENOENT, completion_port_add shall mark the socket entry as not registered in epoll. ]
+                socket_entry->is_registered = false;
+
+                epoll_registration.events = internal_completion_port_get_epoll_interest(!is_outbound, is_outbound);
+
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_038: [ If epoll_ctl with EPOLL_CTL_MOD fails with ENOENT, completion_port_add shall call epoll_ctl with EPOLL_CTL_ADD, the epoll interest of the new operation only and the socket entry as data.ptr. ]
+                epoll_ctl_result = epoll_ctl(completion_port->epoll, EPOLL_CTL_ADD, socket, &epoll_registration);
+            }
+            else
+            {
+                /* do nothing */
+            }
         }
         else
         {
@@ -252,15 +311,21 @@ static int internal_completion_port_queue_operation(COMPLETION_PORT* completion_
         if (epoll_ctl_result != 0)
         {
             LogErrorNo("failure epoll_ctl socket=%" PRI_SOCKET ", is_registered=%" PRI_BOOL ", events=0x%" PRIx32 "", socket, MU_BOOL_VALUE(socket_entry->is_registered), epoll_registration.events);
-            if (!socket_entry->is_registered)
+            if (is_new_socket_entry)
             {
-                // Codes_SRS_COMPLETION_PORT_LINUX_01_011: [ If epoll_ctl with EPOLL_CTL_ADD fails, completion_port_add shall remove the new socket entry from the socket entry lookup and free it. ]
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_011: [ If epoll_ctl with EPOLL_CTL_ADD fails for a socket entry allocated by this call, completion_port_add shall remove the socket entry from the socket entry lookup and free it. ]
                 // The socket entry was never registered in epoll, so no event can reference it
                 *socket_entry_link = socket_entry->next;
                 free(socket_entry);
             }
+            else if (!socket_entry->is_registered)
+            {
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_039: [ If epoll_ctl with EPOLL_CTL_ADD fails for a socket entry that existed before the call, completion_port_add shall keep the socket entry in the socket entry lookup. ]
+                // The socket entry was registered before, so an epoll_wait batch that is being processed may still reference it
+            }
             else
             {
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_040: [ If epoll_ctl with EPOLL_CTL_MOD fails with an error other than ENOENT, completion_port_add shall leave the pending operations of the socket entry queued. ]
                 // A failed EPOLL_CTL_MOD leaves the existing registration of the socket unchanged
             }
             result = MU_FAILURE;
@@ -284,19 +349,6 @@ static int internal_completion_port_queue_operation(COMPLETION_PORT* completion_
     return result;
 }
 
-static void internal_completion_port_abandon_operations(COMPLETION_PORT_OPERATION* operation)
-{
-    while (operation != NULL)
-    {
-        COMPLETION_PORT_OPERATION* next_operation = operation->next;
-        // Codes_SRS_COMPLETION_PORT_LINUX_01_019: [ completion_port_remove shall call the event_callback of every pending operation of the socket entry with COMPLETION_PORT_EPOLL_ABANDONED. ]
-        operation->event_callback(operation->event_callback_ctx, COMPLETION_PORT_EPOLL_ABANDONED);
-        // Codes_SRS_COMPLETION_PORT_LINUX_01_020: [ completion_port_remove shall free every abandoned operation. ]
-        free(operation);
-        operation = next_operation;
-    }
-}
-
 static void internal_completion_port_free_retired_socket_entries(COMPLETION_PORT* completion_port)
 {
     internal_completion_port_lock(completion_port);
@@ -311,6 +363,8 @@ static void internal_completion_port_process_event(COMPLETION_PORT* completion_p
 {
     COMPLETION_PORT_OPERATION* inbound_operation = NULL;
     COMPLETION_PORT_OPERATION* outbound_operation = NULL;
+    COMPLETION_PORT_OPERATION* failed_operations = NULL;
+    bool is_executing_callbacks = false;
 
     // Codes_SRS_COMPLETION_PORT_LINUX_01_023: [ For each event, epoll_worker_func shall acquire the completion port lock. ]
     internal_completion_port_lock(completion_port);
@@ -342,16 +396,6 @@ static void internal_completion_port_process_event(COMPLETION_PORT* completion_p
             /* do nothing */
         }
 
-        if ((inbound_operation == NULL) && (outbound_operation == NULL))
-        {
-            /* do nothing */
-        }
-        else
-        {
-            // Codes_SRS_COMPLETION_PORT_LINUX_01_027: [ If an operation was removed from a queue, epoll_worker_func shall increment the executing callback count of the socket entry. ]
-            (void)interlocked_increment(&socket_entry->executing_callback_count);
-        }
-
         if ((socket_entry->inbound_operations.head == NULL) && (socket_entry->outbound_operations.head == NULL))
         {
             // Codes_SRS_COMPLETION_PORT_LINUX_01_029: [ If no operation is pending for the socket entry, epoll_worker_func shall not re-arm the socket. ]
@@ -366,12 +410,27 @@ static void internal_completion_port_process_event(COMPLETION_PORT* completion_p
             // Codes_SRS_COMPLETION_PORT_LINUX_01_028: [ If any operation is still pending for the socket entry, epoll_worker_func shall re-arm the socket by calling epoll_ctl with EPOLL_CTL_MOD, the epoll interest of the socket entry and the socket entry as data.ptr. ]
             if (epoll_ctl(completion_port->epoll, EPOLL_CTL_MOD, socket_entry->socket, &epoll_registration) != 0)
             {
-                LogErrorNo("failure re-arming socket=%" PRI_SOCKET " with epoll_ctl EPOLL_CTL_MOD, events=0x%" PRIx32 "", socket_entry->socket, epoll_registration.events);
+                LogErrorNo("failure re-arming socket=%" PRI_SOCKET " with epoll_ctl EPOLL_CTL_MOD, events=0x%" PRIx32 ", failing its pending operations", socket_entry->socket, epoll_registration.events);
+
+                // EPOLLONESHOT disarmed the socket and nothing re-arms it, so the pending operations would only complete at completion_port_remove
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_043: [ If re-arming the socket fails, epoll_worker_func shall take all pending operations off the queues of the socket entry. ]
+                failed_operations = internal_completion_port_take_all_operations(socket_entry);
             }
             else
             {
                 /* do nothing */
             }
+        }
+
+        if ((inbound_operation == NULL) && (outbound_operation == NULL) && (failed_operations == NULL))
+        {
+            /* do nothing */
+        }
+        else
+        {
+            // Codes_SRS_COMPLETION_PORT_LINUX_01_027: [ If an operation was removed from a queue, epoll_worker_func shall increment the executing callback count of the socket entry. ]
+            (void)interlocked_increment(&socket_entry->executing_callback_count);
+            is_executing_callbacks = true;
         }
     }
 
@@ -414,7 +473,11 @@ static void internal_completion_port_process_event(COMPLETION_PORT* completion_p
         free(outbound_operation);
     }
 
-    if ((inbound_operation == NULL) && (outbound_operation == NULL))
+    // Codes_SRS_COMPLETION_PORT_LINUX_01_044: [ epoll_worker_func shall call the event_callback of every operation it took off the queues because re-arming failed with COMPLETION_PORT_EPOLL_ERROR. ]
+    // Codes_SRS_COMPLETION_PORT_LINUX_01_034: [ epoll_worker_func shall free the removed operations after calling their event_callback. ]
+    internal_completion_port_complete_operations(failed_operations, COMPLETION_PORT_EPOLL_ERROR);
+
+    if (!is_executing_callbacks)
     {
         /* do nothing */
     }
@@ -642,10 +705,18 @@ int completion_port_add(COMPLETION_PORT_HANDLE completion_port, int epoll_op, SO
                 // Codes_SRS_COMPLETION_PORT_LINUX_01_005: [ completion_port_add shall acquire the completion port lock. ]
                 internal_completion_port_lock(completion_port);
 
-                int queue_result = internal_completion_port_queue_operation(completion_port, socket, operation);
+                COMPLETION_PORT_OPERATION* stale_operations;
+                int queue_result = internal_completion_port_queue_operation(completion_port, socket, operation, &stale_operations);
 
                 // Codes_SRS_COMPLETION_PORT_LINUX_01_012: [ completion_port_add shall release the completion port lock. ]
                 internal_completion_port_unlock(completion_port);
+
+                // The stale operations are off the queues, so neither epoll_worker_func nor completion_port_remove can complete them.
+                // They are not counted as executing callbacks: they belong to the closed socket, and decrementing the count here could
+                // touch a socket entry that a concurrent completion_port_remove already retired.
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_041: [ After releasing the completion port lock, completion_port_add shall call the event_callback of every operation it took off the queues because of ENOENT with COMPLETION_PORT_EPOLL_ABANDONED. ]
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_042: [ completion_port_add shall free every operation it abandoned. ]
+                internal_completion_port_complete_operations(stale_operations, COMPLETION_PORT_EPOLL_ABANDONED);
 
                 if (queue_result != 0)
                 {
@@ -689,8 +760,7 @@ void completion_port_remove(COMPLETION_PORT_HANDLE completion_port, SOCKET_HANDL
         {
             (void)interlocked_increment(&completion_port->pending_calls);
 
-            COMPLETION_PORT_OPERATION* abandoned_inbound_operations;
-            COMPLETION_PORT_OPERATION* abandoned_outbound_operations;
+            COMPLETION_PORT_OPERATION* abandoned_operations;
 
             // Codes_SRS_COMPLETION_PORT_LINUX_01_014: [ completion_port_remove shall acquire the completion port lock. ]
             internal_completion_port_lock(completion_port);
@@ -709,8 +779,7 @@ void completion_port_remove(COMPLETION_PORT_HANDLE completion_port, SOCKET_HANDL
             SOCKET_ENTRY* socket_entry = *socket_entry_link;
             if (socket_entry == NULL)
             {
-                abandoned_inbound_operations = NULL;
-                abandoned_outbound_operations = NULL;
+                abandoned_operations = NULL;
             }
             else
             {
@@ -721,12 +790,7 @@ void completion_port_remove(COMPLETION_PORT_HANDLE completion_port, SOCKET_HANDL
                 // Codes_SRS_COMPLETION_PORT_LINUX_01_017: [ completion_port_remove shall mark the socket entry as removed. ]
                 socket_entry->is_removed = true;
 
-                abandoned_inbound_operations = socket_entry->inbound_operations.head;
-                abandoned_outbound_operations = socket_entry->outbound_operations.head;
-                socket_entry->inbound_operations.head = NULL;
-                socket_entry->inbound_operations.tail = NULL;
-                socket_entry->outbound_operations.head = NULL;
-                socket_entry->outbound_operations.tail = NULL;
+                abandoned_operations = internal_completion_port_take_all_operations(socket_entry);
             }
 
             // Codes_SRS_COMPLETION_PORT_LINUX_01_018: [ completion_port_remove shall release the completion port lock before calling any event_callback. ]
@@ -738,8 +802,9 @@ void completion_port_remove(COMPLETION_PORT_HANDLE completion_port, SOCKET_HANDL
             }
             else
             {
-                internal_completion_port_abandon_operations(abandoned_inbound_operations);
-                internal_completion_port_abandon_operations(abandoned_outbound_operations);
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_019: [ completion_port_remove shall call the event_callback of every pending operation of the socket entry with COMPLETION_PORT_EPOLL_ABANDONED. ]
+                // Codes_SRS_COMPLETION_PORT_LINUX_01_020: [ completion_port_remove shall free every abandoned operation. ]
+                internal_completion_port_complete_operations(abandoned_operations, COMPLETION_PORT_EPOLL_ABANDONED);
 
                 // Codes_SRS_COMPLETION_PORT_LINUX_11_039: [ If the event_callback is currently executing, completion_port_remove shall wait for the event_callback function to finish before completing. ]
                 if (InterlockedHL_WaitForValue(&socket_entry->executing_callback_count, 0, UINT32_MAX) != INTERLOCKED_HL_OK)

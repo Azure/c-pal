@@ -15,7 +15,9 @@ Therefore `completion_port_linux` keeps one socket entry per socket:
 - The *epoll interest* of a socket entry is `EPOLLIN | EPOLLRDHUP` if inbound operations are pending, plus `EPOLLOUT` if outbound operations are pending, plus `EPOLLONESHOT`.
 - The socket is registered once in epoll, with the epoll interest of the socket entry and with `data.ptr` pointing to the socket entry.
 - For each event, `epoll_worker_func` completes at most one inbound and at most one outbound operation and re-arms the socket with the epoll interest of the operations that are still pending.
-- Every operation accepted by `completion_port_add` has its `event_callback` called exactly once: either by `epoll_worker_func` or with `COMPLETION_PORT_EPOLL_ABANDONED` by `completion_port_remove`. Both take an operation out of its queue under the completion port lock before calling its `event_callback`, and they never call an `event_callback` while holding the lock.
+- Every operation accepted by `completion_port_add` has its `event_callback` called exactly once: by `epoll_worker_func` (with the action of the event, or with `COMPLETION_PORT_EPOLL_ERROR` if re-arming the socket fails), or with `COMPLETION_PORT_EPOLL_ABANDONED` by `completion_port_remove` or by `completion_port_add` when it recovers a stale socket entry. Each of them takes an operation off its queue under the completion port lock before calling its `event_callback`, and none of them calls an `event_callback` while holding the lock.
+- If a socket is closed without `completion_port_remove`, the kernel drops its registration but its socket entry stays in the lookup. When the descriptor is reused, `EPOLL_CTL_MOD` fails with `ENOENT`: `completion_port_add` then abandons the operations of the closed socket and registers the socket again with `EPOLL_CTL_ADD`. The socket entry itself is kept, because it is still the lookup entry for the descriptor and an `epoll_wait` batch that is being processed may reference it. The abandoned operations are not counted as executing callbacks: they belong to the closed socket, and `completion_port_add` does not touch the socket entry after releasing the lock, because a concurrent `completion_port_remove` may retire it by then.
+- If `epoll_worker_func` cannot re-arm a socket, `EPOLLONESHOT` leaves the socket disarmed and nothing else would re-arm it, so `epoll_worker_func` completes all the operations that are still pending with `COMPLETION_PORT_EPOLL_ERROR`. They are counted as executing callbacks, so `completion_port_remove` waits for them.
 - `completion_port_remove` does not free the socket entry, because `epoll_worker_func` may still hold a pointer to it from an `epoll_wait` batch that returned before the socket was removed from epoll. The socket entry is put on a retired list instead and is freed by `epoll_worker_func` before its next `epoll_wait` call (when all such batches have been processed) or by `completion_port_dec_ref`.
 
 ## Exposed API
@@ -131,13 +133,27 @@ MOCKABLE_FUNCTION(, int, completion_port_add, COMPLETION_PORT_HANDLE, completion
 
 **SRS_COMPLETION_PORT_LINUX_01_008: [** If the socket entry is registered in epoll, `completion_port_add` shall call `epoll_ctl` with `EPOLL_CTL_MOD`, the epoll interest of the socket entry including the new operation and the socket entry as `data.ptr`. **]**
 
+**SRS_COMPLETION_PORT_LINUX_01_036: [** If `epoll_ctl` with `EPOLL_CTL_MOD` fails with `ENOENT`, `completion_port_add` shall take all pending operations off the queues of the socket entry. **]**
+
+**SRS_COMPLETION_PORT_LINUX_01_037: [** If `epoll_ctl` with `EPOLL_CTL_MOD` fails with `ENOENT`, `completion_port_add` shall mark the socket entry as not registered in epoll. **]**
+
+**SRS_COMPLETION_PORT_LINUX_01_038: [** If `epoll_ctl` with `EPOLL_CTL_MOD` fails with `ENOENT`, `completion_port_add` shall call `epoll_ctl` with `EPOLL_CTL_ADD`, the epoll interest of the new operation only and the socket entry as `data.ptr`. **]**
+
+**SRS_COMPLETION_PORT_LINUX_01_040: [** If `epoll_ctl` with `EPOLL_CTL_MOD` fails with an error other than `ENOENT`, `completion_port_add` shall leave the pending operations of the socket entry queued. **]**
+
 **SRS_COMPLETION_PORT_LINUX_01_009: [** If `epoll_ctl` succeeds and `epoll_op` contains `EPOLLOUT`, `completion_port_add` shall append the operation to the outbound operation queue of the socket entry. **]**
 
 **SRS_COMPLETION_PORT_LINUX_01_010: [** If `epoll_ctl` succeeds and `epoll_op` does not contain `EPOLLOUT`, `completion_port_add` shall append the operation to the inbound operation queue of the socket entry. **]**
 
-**SRS_COMPLETION_PORT_LINUX_01_011: [** If `epoll_ctl` with `EPOLL_CTL_ADD` fails, `completion_port_add` shall remove the new socket entry from the socket entry lookup and free it. **]**
+**SRS_COMPLETION_PORT_LINUX_01_011: [** If `epoll_ctl` with `EPOLL_CTL_ADD` fails for a socket entry allocated by this call, `completion_port_add` shall remove the socket entry from the socket entry lookup and free it. **]**
+
+**SRS_COMPLETION_PORT_LINUX_01_039: [** If `epoll_ctl` with `EPOLL_CTL_ADD` fails for a socket entry that existed before the call, `completion_port_add` shall keep the socket entry in the socket entry lookup. **]**
 
 **SRS_COMPLETION_PORT_LINUX_01_012: [** `completion_port_add` shall release the completion port lock. **]**
+
+**SRS_COMPLETION_PORT_LINUX_01_041: [** After releasing the completion port lock, `completion_port_add` shall call the `event_callback` of every operation it took off the queues because of `ENOENT` with `COMPLETION_PORT_EPOLL_ABANDONED`. **]**
+
+**SRS_COMPLETION_PORT_LINUX_01_042: [** `completion_port_add` shall free every operation it abandoned. **]**
 
 **SRS_COMPLETION_PORT_LINUX_01_013: [** If queueing the operation fails, `completion_port_add` shall free the pending operation. **]**
 
@@ -205,11 +221,13 @@ static int epoll_worker_func(void* parameter)
 
 **SRS_COMPLETION_PORT_LINUX_01_026: [** If the event contains `EPOLLOUT`, `EPOLLERR` or `EPOLLHUP`, `epoll_worker_func` shall remove the first operation, if any, from the outbound operation queue of the socket entry. **]**
 
-**SRS_COMPLETION_PORT_LINUX_01_027: [** If an operation was removed from a queue, `epoll_worker_func` shall increment the executing callback count of the socket entry. **]**
-
 **SRS_COMPLETION_PORT_LINUX_01_028: [** If any operation is still pending for the socket entry, `epoll_worker_func` shall re-arm the socket by calling `epoll_ctl` with `EPOLL_CTL_MOD`, the epoll interest of the socket entry and the socket entry as `data.ptr`. **]**
 
+**SRS_COMPLETION_PORT_LINUX_01_043: [** If re-arming the socket fails, `epoll_worker_func` shall take all pending operations off the queues of the socket entry. **]**
+
 **SRS_COMPLETION_PORT_LINUX_01_029: [** If no operation is pending for the socket entry, `epoll_worker_func` shall not re-arm the socket. **]**
+
+**SRS_COMPLETION_PORT_LINUX_01_027: [** If an operation was removed from a queue, `epoll_worker_func` shall increment the executing callback count of the socket entry. **]**
 
 **SRS_COMPLETION_PORT_LINUX_01_030: [** `epoll_worker_func` shall release the completion port lock before calling any `event_callback`. **]**
 
@@ -218,6 +236,8 @@ static int epoll_worker_func(void* parameter)
 **SRS_COMPLETION_PORT_LINUX_01_032: [** Otherwise, `epoll_worker_func` shall call the `event_callback` of the removed inbound operation with `COMPLETION_PORT_EPOLL_EPOLLIN`. **]**
 
 **SRS_COMPLETION_PORT_LINUX_01_033: [** `epoll_worker_func` shall call the `event_callback` of the removed outbound operation with `COMPLETION_PORT_EPOLL_EPOLLOUT`. **]**
+
+**SRS_COMPLETION_PORT_LINUX_01_044: [** `epoll_worker_func` shall call the `event_callback` of every operation it took off the queues because re-arming failed with `COMPLETION_PORT_EPOLL_ERROR`. **]**
 
 **SRS_COMPLETION_PORT_LINUX_01_034: [** `epoll_worker_func` shall free the removed operations after calling their `event_callback`. **]**
 
