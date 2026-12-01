@@ -6,8 +6,6 @@
 
 `mocked_new_delete` starts disabled; `mocked_new_delete_enable` enables it and `mocked_new_delete_disable` disables it. While `mocked_new_delete` is enabled, `operator new` calls `mocked_new_delete_malloc` while holding an exclusive lock, because umock-c is not thread-safe; otherwise it calls `malloc`. `operator delete` always calls `free`.
 
-`c_pal_mocked_new_delete` builds this module against the `real_` functions, the same way the `c_pal_reals` libraries are built, so its calls to `srw_lock_*`, `malloc` and `free` go to `real_srw_lock_*`, `real_gballoc_hl_malloc` and `real_gballoc_hl_free`. Test suites can therefore mock `c_pal/srw_lock.h` and `c_pal/gballoc_hl.h` while using it. Hook `mocked_new_delete_malloc` to `real_gballoc_hl_malloc` so that `operator delete` frees its memory with the matching allocator.
-
 ## Exposed API
 
 ```c
