@@ -2,7 +2,6 @@
 #Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 # Separate from c_pal because it replaces the global operator new/delete in every binary that links it.
-# It is built against the real_ functions (like c_pal_reals) so consumers can mock srw_lock and gballoc_hl while using it.
 add_library(c_pal_mocked_new_delete STATIC
     inc/c_pal_test_helpers/mocked_new_delete.h
     src/mocked_new_delete_with_reals.cpp
