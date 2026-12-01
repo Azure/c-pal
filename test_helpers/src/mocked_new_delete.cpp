@@ -96,28 +96,25 @@ void* operator new(size_t size)
 {
     void* result;
 
-    /*Codes_SRS_MOCKED_NEW_DELETE_16_015: [ If size is 0, operator new shall allocate 1 byte instead. ]*/
-    size_t allocation_size = (size == 0) ? 1 : size;
-
     if (g_lock == nullptr)
     {
-        /*Codes_SRS_MOCKED_NEW_DELETE_16_016: [ If mocked_new_delete is disabled, operator new shall allocate memory by calling gballoc_hl_malloc with the size to allocate. ]*/
-        result = gballoc_hl_malloc(allocation_size);
+        /*Codes_SRS_MOCKED_NEW_DELETE_16_015: [ If mocked_new_delete is disabled, operator new shall allocate memory by calling malloc with size. ]*/
+        result = malloc(size);
     }
     else
     {
-        /*Codes_SRS_MOCKED_NEW_DELETE_16_017: [ Otherwise: ]*/
-        /*Codes_SRS_MOCKED_NEW_DELETE_16_018: [ operator new shall acquire the lock by calling srw_lock_acquire_exclusive. ]*/
+        /*Codes_SRS_MOCKED_NEW_DELETE_16_016: [ Otherwise: ]*/
+        /*Codes_SRS_MOCKED_NEW_DELETE_16_017: [ operator new shall acquire the lock by calling srw_lock_acquire_exclusive. ]*/
         srw_lock_acquire_exclusive(g_lock);
-        /*Codes_SRS_MOCKED_NEW_DELETE_16_019: [ operator new shall allocate memory by calling mocked_new_delete_malloc with the size to allocate. ]*/
-        result = mocked_new_delete_malloc(allocation_size);
-        /*Codes_SRS_MOCKED_NEW_DELETE_16_020: [ operator new shall release the lock by calling srw_lock_release_exclusive. ]*/
+        /*Codes_SRS_MOCKED_NEW_DELETE_16_018: [ operator new shall allocate memory by calling mocked_new_delete_malloc with size. ]*/
+        result = mocked_new_delete_malloc(size);
+        /*Codes_SRS_MOCKED_NEW_DELETE_16_019: [ operator new shall release the lock by calling srw_lock_release_exclusive. ]*/
         srw_lock_release_exclusive(g_lock);
     }
 
     if (result == nullptr)
     {
-        /*Codes_SRS_MOCKED_NEW_DELETE_16_022: [ If there are any failures, operator new shall throw std::bad_alloc. ]*/
+        /*Codes_SRS_MOCKED_NEW_DELETE_16_021: [ If there are any failures, operator new shall throw std::bad_alloc. ]*/
         throw std::bad_alloc();
     }
     else
@@ -125,13 +122,13 @@ void* operator new(size_t size)
         /* do nothing */
     }
 
-    /*Codes_SRS_MOCKED_NEW_DELETE_16_021: [ operator new shall return the allocated memory on success. ]*/
+    /*Codes_SRS_MOCKED_NEW_DELETE_16_020: [ operator new shall return the allocated memory on success. ]*/
     return result;
 }
 
 void* operator new[](size_t size)
 {
-    /*Codes_SRS_MOCKED_NEW_DELETE_16_023: [ operator new[] shall return the result of calling operator new with size. ]*/
+    /*Codes_SRS_MOCKED_NEW_DELETE_16_022: [ operator new[] shall return the result of calling operator new with size. ]*/
     return ::operator new(size);
 }
 
@@ -139,29 +136,29 @@ void operator delete(void* ptr) noexcept
 {
     if (ptr == nullptr)
     {
-        /*Codes_SRS_MOCKED_NEW_DELETE_16_024: [ If ptr is NULL, operator delete shall return. ]*/
+        /*Codes_SRS_MOCKED_NEW_DELETE_16_023: [ If ptr is NULL, operator delete shall return. ]*/
     }
     else
     {
-        /*Codes_SRS_MOCKED_NEW_DELETE_16_025: [ Otherwise, operator delete shall free ptr by calling gballoc_hl_free. ]*/
-        gballoc_hl_free(ptr);
+        /*Codes_SRS_MOCKED_NEW_DELETE_16_024: [ Otherwise, operator delete shall free ptr by calling free. ]*/
+        free(ptr);
     }
 }
 
 void operator delete[](void* ptr) noexcept
 {
-    /*Codes_SRS_MOCKED_NEW_DELETE_16_026: [ operator delete[] shall call operator delete with ptr. ]*/
+    /*Codes_SRS_MOCKED_NEW_DELETE_16_025: [ operator delete[] shall call operator delete with ptr. ]*/
     ::operator delete(ptr);
 }
 
 void operator delete(void* ptr, size_t) noexcept
 {
-    /*Codes_SRS_MOCKED_NEW_DELETE_16_027: [ Sized operator delete shall call operator delete with ptr. ]*/
+    /*Codes_SRS_MOCKED_NEW_DELETE_16_026: [ Sized operator delete shall call operator delete with ptr. ]*/
     ::operator delete(ptr);
 }
 
 void operator delete[](void* ptr, size_t) noexcept
 {
-    /*Codes_SRS_MOCKED_NEW_DELETE_16_028: [ Sized operator delete[] shall call operator delete with ptr. ]*/
+    /*Codes_SRS_MOCKED_NEW_DELETE_16_027: [ Sized operator delete[] shall call operator delete with ptr. ]*/
     ::operator delete(ptr);
 }
