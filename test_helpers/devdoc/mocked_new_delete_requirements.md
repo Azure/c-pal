@@ -4,8 +4,7 @@
 
 `mocked_new_delete` replaces the global C++ `operator new(size_t)`, `operator new[](size_t)`, `operator delete(void*)`, `operator delete[](void*)`, `operator delete(void*, size_t)` and `operator delete[](void*, size_t)` so that unit tests can make C++ allocations fail through a umock-c mock. Tests must link with `c_pal_mocked_new_delete`.
 
-`mocked_new_delete` starts disabled; `mocked_new_delete_enable` enables it and `mocked_new_delete_disable` disables it. While `mocked_new_delete` is enabled, the replaced `operator new` functions call `mocked_new_delete_malloc` and the replaced `operator delete` functions call `mocked_new_delete_free`, while holding an exclusive lock, because umock-c is not thread-safe; otherwise they call `malloc` and `free`. `malloc` and `free` are c-pal's `gballoc_hl_malloc` and `gballoc_hl_free` (through `c_pal/gballoc_hl_redirect.h`). The lock is not recursive, so the hooks of `mocked_new_delete_malloc` and `mocked_new_delete_free`, and code holding the lock taken by `mocked_new_delete_lock`, must not call the replaced operators.
-
+`mocked_new_delete` starts disabled; `mocked_new_delete_enable` enables it and `mocked_new_delete_disable` disables it. While `mocked_new_delete` is enabled, the replaced `operator new` functions call `mocked_new_delete_malloc` and the replaced `operator delete` functions call `mocked_new_delete_free`, while holding an exclusive lock, because umock-c is not thread-safe; otherwise they call `malloc` and `free`. `malloc` and `free` are c-pal's `gballoc_hl_malloc` and `gballoc_hl_free` (through `c_pal/gballoc_hl_redirect.h`).
 ## Exposed API
 
 ```c
