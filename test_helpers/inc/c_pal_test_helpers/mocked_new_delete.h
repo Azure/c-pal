@@ -18,6 +18,8 @@ extern "C" {
 
 MOCKABLE_FUNCTION(, void*, mocked_new_delete_malloc, size_t, size);
 
+MOCKABLE_FUNCTION(, void, mocked_new_delete_free, void*, ptr);
+
 int mocked_new_delete_enable(void);
 
 void mocked_new_delete_disable(void);

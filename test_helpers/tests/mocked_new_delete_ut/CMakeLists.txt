@@ -14,7 +14,7 @@ set(${theseTestsName}_h_files
 
 include_directories(${CMAKE_CURRENT_LIST_DIR}/../../inc)
 
-build_test_artifacts(${theseTestsName} "tests/c_pal/test_helpers" ADDITIONAL_LIBS c_pal c_pal_reals
+build_test_artifacts(${theseTestsName} "tests/c_pal/test_helpers" ADDITIONAL_LIBS c_pal_reals
     MOCK_PRECOMPILE_HEADERS
         "c_pal/gballoc_hl.h"
         "c_pal/srw_lock.h"

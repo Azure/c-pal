@@ -40,31 +40,70 @@ TEST_SUITE_INITIALIZE(suite_init)
     REGISTER_SRW_LOCK_GLOBAL_MOCK_HOOK();
     REGISTER_GLOBAL_MOCK_HOOK(mocked_new_delete_malloc, real_gballoc_hl_malloc);
     REGISTER_GLOBAL_MOCK_FAIL_RETURN(mocked_new_delete_malloc, nullptr);
-
-    ASSERT_ARE_EQUAL(int, 0, mocked_new_delete_enable());
+    REGISTER_GLOBAL_MOCK_HOOK(mocked_new_delete_free, real_gballoc_hl_free);
 }
 
 TEST_SUITE_CLEANUP(suite_cleanup)
 {
-    mocked_new_delete_disable();
     umock_c_deinit();
     real_gballoc_hl_deinit();
 }
 
 TEST_FUNCTION_INITIALIZE(method_init)
 {
+    ASSERT_ARE_EQUAL(int, 0, mocked_new_delete_enable());
     mocked_new_delete_lock();
     umock_c_reset_all_calls();
     mocked_new_delete_unlock();
 }
 
-TEST_FUNCTION(operator_new_and_delete_record_only_mocked_new_delete_malloc_when_srw_lock_and_gballoc_hl_are_mocked)
+TEST_FUNCTION_CLEANUP(method_cleanup)
+{
+    mocked_new_delete_disable();
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_015: [ If mocked_new_delete is disabled, operator new shall allocate memory by calling malloc with size. ]*/
+TEST_FUNCTION(operator_new_when_mocked_new_delete_is_disabled_records_no_call_when_gballoc_hl_is_mocked)
+{
+    ///arrange
+    mocked_new_delete_disable();
+
+    ///act
+    void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    ///cleanup
+    ::operator delete(ptr);
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_018: [ operator new shall allocate memory by calling mocked_new_delete_malloc with size. ]*/
+TEST_FUNCTION(operator_new_records_only_mocked_new_delete_malloc_when_srw_lock_and_gballoc_hl_are_mocked)
 {
     ///arrange
     STRICT_EXPECTED_CALL(mocked_new_delete_malloc(TEST_ALLOCATION_SIZE));
 
     ///act
-    ::operator delete(::operator new(TEST_ALLOCATION_SIZE));
+    void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    ///cleanup
+    ::operator delete(ptr);
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_041: [ If mocked_new_delete is disabled, operator delete shall free ptr by calling free. ]*/
+TEST_FUNCTION(operator_delete_when_mocked_new_delete_is_disabled_records_no_call_when_gballoc_hl_is_mocked)
+{
+    ///arrange
+    mocked_new_delete_disable();
+    void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
+    umock_c_reset_all_calls();
+
+    ///act
+    ::operator delete(ptr);
 
     ///assert
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());

@@ -33,8 +33,9 @@ static void hook_srw_lock_destroy(SRW_LOCK_HANDLE handle)
 {
     if (allocate_in_srw_lock_destroy)
     {
-        // Goes through malloc only if mocked_new_delete is already disabled
-        ::operator delete(::operator new(TEST_ALLOCATION_SIZE));
+        // Goes through malloc and free only if mocked_new_delete is already disabled
+        void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
+        ::operator delete(ptr);
     }
     else
     {
@@ -62,6 +63,13 @@ static void setup_mocked_allocation_expectations(size_t size)
     STRICT_EXPECTED_CALL(srw_lock_release_exclusive(test_lock));
 }
 
+static void setup_mocked_free_expectations(void* ptr)
+{
+    STRICT_EXPECTED_CALL(srw_lock_acquire_exclusive(test_lock));
+    STRICT_EXPECTED_CALL(mocked_new_delete_free(ptr));
+    STRICT_EXPECTED_CALL(srw_lock_release_exclusive(test_lock));
+}
+
 BEGIN_TEST_SUITE(TEST_SUITE_NAME_FROM_CMAKE)
 
 TEST_SUITE_INITIALIZE(suite_init)
@@ -74,11 +82,13 @@ TEST_SUITE_INITIALIZE(suite_init)
     REGISTER_UMOCK_ALIAS_TYPE(SRW_LOCK_HANDLE, void*);
 
     REGISTER_GBALLOC_HL_GLOBAL_MOCK_HOOK();
+    REGISTER_GLOBAL_MOCK_FAIL_RETURN(malloc, nullptr);
     REGISTER_SRW_LOCK_GLOBAL_MOCK_HOOK();
     REGISTER_GLOBAL_MOCK_HOOK(srw_lock_destroy, hook_srw_lock_destroy);
     REGISTER_GLOBAL_MOCK_FAIL_RETURN(srw_lock_create, nullptr);
     REGISTER_GLOBAL_MOCK_HOOK(mocked_new_delete_malloc, real_gballoc_hl_malloc);
     REGISTER_GLOBAL_MOCK_FAIL_RETURN(mocked_new_delete_malloc, nullptr);
+    REGISTER_GLOBAL_MOCK_HOOK(mocked_new_delete_free, real_gballoc_hl_free);
 }
 
 TEST_SUITE_CLEANUP(suite_cleanup)
@@ -137,9 +147,11 @@ TEST_FUNCTION(mocked_new_delete_enable_succeeds)
     // mocked_new_delete is enabled: operator new now goes through mocked_new_delete_malloc under the lock
     umock_c_reset_all_calls();
     setup_mocked_allocation_expectations(TEST_ALLOCATION_SIZE);
-    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
-    ::operator delete(::operator new(TEST_ALLOCATION_SIZE));
+    void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    ///cleanup
+    ::operator delete(ptr);
 }
 
 /*Tests_SRS_MOCKED_NEW_DELETE_16_006: [ If there are any failures, mocked_new_delete_enable shall fail and return a non-zero value. ]*/
@@ -328,7 +340,40 @@ TEST_FUNCTION(when_mocked_new_delete_malloc_fails_then_operator_new_throws_bad_a
             ///act
             try
             {
-                ::operator delete(::operator new(TEST_ALLOCATION_SIZE));
+                (void)::operator new(TEST_ALLOCATION_SIZE);
+            }
+            catch (const std::bad_alloc&)
+            {
+                caught_bad_alloc = true;
+            }
+
+            ///assert
+            ASSERT_ARE_EQUAL(bool, true, caught_bad_alloc, "On failed call %zu", i);
+            ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls(), "On failed call %zu", i);
+        }
+    }
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_021: [ If there are any failures, operator new shall throw std::bad_alloc. ]*/
+TEST_FUNCTION(when_malloc_fails_then_operator_new_throws_bad_alloc)
+{
+    ///arrange
+    STRICT_EXPECTED_CALL(malloc(TEST_ALLOCATION_SIZE));
+
+    umock_c_negative_tests_snapshot();
+
+    for (size_t i = 0; i < umock_c_negative_tests_call_count(); i++)
+    {
+        if (umock_c_negative_tests_can_call_fail(i))
+        {
+            umock_c_negative_tests_reset();
+            umock_c_negative_tests_fail_call(i);
+            bool caught_bad_alloc = false;
+
+            ///act
+            try
+            {
+                (void)::operator new(TEST_ALLOCATION_SIZE);
             }
             catch (const std::bad_alloc&)
             {
@@ -344,30 +389,132 @@ TEST_FUNCTION(when_mocked_new_delete_malloc_fails_then_operator_new_throws_bad_a
 
 /* operator new[] */
 
-/*Tests_SRS_MOCKED_NEW_DELETE_16_022: [ operator new[] shall return the result of calling operator new with size. ]*/
-TEST_FUNCTION(operator_new_array_calls_operator_new)
+/*Tests_SRS_MOCKED_NEW_DELETE_16_034: [ If mocked_new_delete is disabled, operator new[] shall allocate memory by calling malloc with size. ]*/
+TEST_FUNCTION(operator_new_array_when_mocked_new_delete_is_disabled_calls_malloc)
 {
     ///arrange
-    enable_mocking();
-    setup_mocked_allocation_expectations(TEST_ALLOCATION_SIZE);
+    void* allocation = nullptr;
+    STRICT_EXPECTED_CALL(malloc(TEST_ALLOCATION_SIZE))
+        .CaptureReturn(&allocation);
 
     ///act
     void* result = ::operator new[](TEST_ALLOCATION_SIZE);
 
     ///assert
     ASSERT_IS_NOT_NULL(result);
+    ASSERT_ARE_EQUAL(void_ptr, allocation, result);
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 
     ///cleanup
     ::operator delete[](result);
 }
 
+/*Tests_SRS_MOCKED_NEW_DELETE_16_035: [ Otherwise: ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_036: [ operator new[] shall acquire the lock by calling srw_lock_acquire_exclusive. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_037: [ operator new[] shall allocate memory by calling mocked_new_delete_malloc with size. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_038: [ operator new[] shall release the lock by calling srw_lock_release_exclusive. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_039: [ operator new[] shall return the allocated memory on success. ]*/
+TEST_FUNCTION(operator_new_array_when_mocked_new_delete_is_enabled_calls_mocked_new_delete_malloc_under_the_lock)
+{
+    ///arrange
+    enable_mocking();
+    void* allocation = nullptr;
+    STRICT_EXPECTED_CALL(srw_lock_acquire_exclusive(test_lock));
+    STRICT_EXPECTED_CALL(mocked_new_delete_malloc(TEST_ALLOCATION_SIZE))
+        .CaptureReturn(&allocation);
+    STRICT_EXPECTED_CALL(srw_lock_release_exclusive(test_lock));
+
+    ///act
+    void* result = ::operator new[](TEST_ALLOCATION_SIZE);
+
+    ///assert
+    ASSERT_ARE_EQUAL(void_ptr, allocation, result);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    ///cleanup
+    ::operator delete[](result);
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_040: [ If there are any failures, operator new[] shall throw std::bad_alloc. ]*/
+TEST_FUNCTION(when_mocked_new_delete_malloc_fails_then_operator_new_array_throws_bad_alloc)
+{
+    ///arrange
+    enable_mocking();
+    setup_mocked_allocation_expectations(TEST_ALLOCATION_SIZE);
+
+    umock_c_negative_tests_snapshot();
+
+    for (size_t i = 0; i < umock_c_negative_tests_call_count(); i++)
+    {
+        if (umock_c_negative_tests_can_call_fail(i))
+        {
+            umock_c_negative_tests_reset();
+            umock_c_negative_tests_fail_call(i);
+            bool caught_bad_alloc = false;
+
+            ///act
+            try
+            {
+                (void)::operator new[](TEST_ALLOCATION_SIZE);
+            }
+            catch (const std::bad_alloc&)
+            {
+                caught_bad_alloc = true;
+            }
+
+            ///assert
+            ASSERT_ARE_EQUAL(bool, true, caught_bad_alloc, "On failed call %zu", i);
+            ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls(), "On failed call %zu", i);
+        }
+    }
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_040: [ If there are any failures, operator new[] shall throw std::bad_alloc. ]*/
+TEST_FUNCTION(when_malloc_fails_then_operator_new_array_throws_bad_alloc)
+{
+    ///arrange
+    STRICT_EXPECTED_CALL(malloc(TEST_ALLOCATION_SIZE));
+
+    umock_c_negative_tests_snapshot();
+
+    for (size_t i = 0; i < umock_c_negative_tests_call_count(); i++)
+    {
+        if (umock_c_negative_tests_can_call_fail(i))
+        {
+            umock_c_negative_tests_reset();
+            umock_c_negative_tests_fail_call(i);
+            bool caught_bad_alloc = false;
+
+            ///act
+            try
+            {
+                (void)::operator new[](TEST_ALLOCATION_SIZE);
+            }
+            catch (const std::bad_alloc&)
+            {
+                caught_bad_alloc = true;
+            }
+
+            ///assert
+            ASSERT_ARE_EQUAL(bool, true, caught_bad_alloc, "On failed call %zu", i);
+            ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls(), "On failed call %zu", i);
+        }
+    }
+}
+
 /* operator delete */
 
 /*Tests_SRS_MOCKED_NEW_DELETE_16_023: [ If ptr is NULL, operator delete shall return. ]*/
-TEST_FUNCTION(operator_delete_with_NULL_returns)
+PARAMETERIZED_TEST_FUNCTION(operator_delete_with_NULL_returns,
+    ARGS(bool, enabled),
+    CASE((false), when_mocked_new_delete_is_disabled),
+    CASE((true), when_mocked_new_delete_is_enabled))
 {
     ///arrange
+    if (enabled)
+    {
+        enable_mocking();
+    }
 
     ///act
     ::operator delete(nullptr);
@@ -376,11 +523,10 @@ TEST_FUNCTION(operator_delete_with_NULL_returns)
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 }
 
-/*Tests_SRS_MOCKED_NEW_DELETE_16_024: [ Otherwise, operator delete shall free ptr by calling free. ]*/
-TEST_FUNCTION(operator_delete_when_mocked_new_delete_is_enabled_frees_ptr_by_calling_free)
+/*Tests_SRS_MOCKED_NEW_DELETE_16_041: [ If mocked_new_delete is disabled, operator delete shall free ptr by calling free. ]*/
+TEST_FUNCTION(operator_delete_when_mocked_new_delete_is_disabled_calls_free)
 {
     ///arrange
-    enable_mocking();
     void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
     umock_c_reset_all_calls();
     STRICT_EXPECTED_CALL(free(ptr));
@@ -392,10 +538,48 @@ TEST_FUNCTION(operator_delete_when_mocked_new_delete_is_enabled_frees_ptr_by_cal
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 }
 
+/*Tests_SRS_MOCKED_NEW_DELETE_16_042: [ Otherwise: ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_043: [ operator delete shall acquire the lock by calling srw_lock_acquire_exclusive. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_044: [ operator delete shall free ptr by calling mocked_new_delete_free. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_045: [ operator delete shall release the lock by calling srw_lock_release_exclusive. ]*/
+TEST_FUNCTION(operator_delete_when_mocked_new_delete_is_enabled_calls_mocked_new_delete_free_under_the_lock)
+{
+    ///arrange
+    enable_mocking();
+    void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
+    umock_c_reset_all_calls();
+    setup_mocked_free_expectations(ptr);
+
+    ///act
+    ::operator delete(ptr);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
 /* operator delete[] */
 
-/*Tests_SRS_MOCKED_NEW_DELETE_16_025: [ operator delete[] shall call operator delete with ptr. ]*/
-TEST_FUNCTION(operator_delete_array_frees_ptr_by_calling_free)
+/*Tests_SRS_MOCKED_NEW_DELETE_16_046: [ If ptr is NULL, operator delete[] shall return. ]*/
+PARAMETERIZED_TEST_FUNCTION(operator_delete_array_with_NULL_returns,
+    ARGS(bool, enabled),
+    CASE((false), when_mocked_new_delete_is_disabled),
+    CASE((true), when_mocked_new_delete_is_enabled))
+{
+    ///arrange
+    if (enabled)
+    {
+        enable_mocking();
+    }
+
+    ///act
+    ::operator delete[](nullptr);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_047: [ If mocked_new_delete is disabled, operator delete[] shall free ptr by calling free. ]*/
+TEST_FUNCTION(operator_delete_array_when_mocked_new_delete_is_disabled_calls_free)
 {
     ///arrange
     void* ptr = ::operator new[](TEST_ALLOCATION_SIZE);
@@ -409,10 +593,48 @@ TEST_FUNCTION(operator_delete_array_frees_ptr_by_calling_free)
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 }
 
+/*Tests_SRS_MOCKED_NEW_DELETE_16_048: [ Otherwise: ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_049: [ operator delete[] shall acquire the lock by calling srw_lock_acquire_exclusive. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_050: [ operator delete[] shall free ptr by calling mocked_new_delete_free. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_051: [ operator delete[] shall release the lock by calling srw_lock_release_exclusive. ]*/
+TEST_FUNCTION(operator_delete_array_when_mocked_new_delete_is_enabled_calls_mocked_new_delete_free_under_the_lock)
+{
+    ///arrange
+    enable_mocking();
+    void* ptr = ::operator new[](TEST_ALLOCATION_SIZE);
+    umock_c_reset_all_calls();
+    setup_mocked_free_expectations(ptr);
+
+    ///act
+    ::operator delete[](ptr);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
 /* sized operator delete */
 
-/*Tests_SRS_MOCKED_NEW_DELETE_16_026: [ Sized operator delete shall call operator delete with ptr. ]*/
-TEST_FUNCTION(sized_operator_delete_frees_ptr_by_calling_free)
+/*Tests_SRS_MOCKED_NEW_DELETE_16_052: [ If ptr is NULL, sized operator delete shall return. ]*/
+PARAMETERIZED_TEST_FUNCTION(sized_operator_delete_with_NULL_returns,
+    ARGS(bool, enabled),
+    CASE((false), when_mocked_new_delete_is_disabled),
+    CASE((true), when_mocked_new_delete_is_enabled))
+{
+    ///arrange
+    if (enabled)
+    {
+        enable_mocking();
+    }
+
+    ///act
+    ::operator delete(nullptr, TEST_ALLOCATION_SIZE);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_053: [ If mocked_new_delete is disabled, sized operator delete shall free ptr by calling free. ]*/
+TEST_FUNCTION(sized_operator_delete_when_mocked_new_delete_is_disabled_calls_free)
 {
     ///arrange
     void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
@@ -426,15 +648,72 @@ TEST_FUNCTION(sized_operator_delete_frees_ptr_by_calling_free)
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 }
 
+/*Tests_SRS_MOCKED_NEW_DELETE_16_054: [ Otherwise: ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_055: [ Sized operator delete shall acquire the lock by calling srw_lock_acquire_exclusive. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_056: [ Sized operator delete shall free ptr by calling mocked_new_delete_free. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_057: [ Sized operator delete shall release the lock by calling srw_lock_release_exclusive. ]*/
+TEST_FUNCTION(sized_operator_delete_when_mocked_new_delete_is_enabled_calls_mocked_new_delete_free_under_the_lock)
+{
+    ///arrange
+    enable_mocking();
+    void* ptr = ::operator new(TEST_ALLOCATION_SIZE);
+    umock_c_reset_all_calls();
+    setup_mocked_free_expectations(ptr);
+
+    ///act
+    ::operator delete(ptr, TEST_ALLOCATION_SIZE);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
 /* sized operator delete[] */
 
-/*Tests_SRS_MOCKED_NEW_DELETE_16_027: [ Sized operator delete[] shall call operator delete with ptr. ]*/
-TEST_FUNCTION(sized_operator_delete_array_frees_ptr_by_calling_free)
+/*Tests_SRS_MOCKED_NEW_DELETE_16_058: [ If ptr is NULL, sized operator delete[] shall return. ]*/
+PARAMETERIZED_TEST_FUNCTION(sized_operator_delete_array_with_NULL_returns,
+    ARGS(bool, enabled),
+    CASE((false), when_mocked_new_delete_is_disabled),
+    CASE((true), when_mocked_new_delete_is_enabled))
+{
+    ///arrange
+    if (enabled)
+    {
+        enable_mocking();
+    }
+
+    ///act
+    ::operator delete[](nullptr, TEST_ALLOCATION_SIZE);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_059: [ If mocked_new_delete is disabled, sized operator delete[] shall free ptr by calling free. ]*/
+TEST_FUNCTION(sized_operator_delete_array_when_mocked_new_delete_is_disabled_calls_free)
 {
     ///arrange
     void* ptr = ::operator new[](TEST_ALLOCATION_SIZE);
     umock_c_reset_all_calls();
     STRICT_EXPECTED_CALL(free(ptr));
+
+    ///act
+    ::operator delete[](ptr, TEST_ALLOCATION_SIZE);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
+/*Tests_SRS_MOCKED_NEW_DELETE_16_060: [ Otherwise: ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_061: [ Sized operator delete[] shall acquire the lock by calling srw_lock_acquire_exclusive. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_062: [ Sized operator delete[] shall free ptr by calling mocked_new_delete_free. ]*/
+/*Tests_SRS_MOCKED_NEW_DELETE_16_063: [ Sized operator delete[] shall release the lock by calling srw_lock_release_exclusive. ]*/
+TEST_FUNCTION(sized_operator_delete_array_when_mocked_new_delete_is_enabled_calls_mocked_new_delete_free_under_the_lock)
+{
+    ///arrange
+    enable_mocking();
+    void* ptr = ::operator new[](TEST_ALLOCATION_SIZE);
+    umock_c_reset_all_calls();
+    setup_mocked_free_expectations(ptr);
 
     ///act
     ::operator delete[](ptr, TEST_ALLOCATION_SIZE);
