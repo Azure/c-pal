@@ -203,7 +203,7 @@ TEST_FUNCTION(a_timer_callback_releasing_the_last_reference_before_threadpool_ti
     // started with the longest delay, so that it only fires once threadpool_timer_restart arms it again
     THANDLE(THREADPOOL_TIMER) timer = threadpool_timer_start(threadpool, UINT32_MAX, 0, timer_work_function_that_releases_its_timer, &timer_context);
     ASSERT_IS_NOT_NULL(timer);
-    // the context holds the only reference, like the retry timer of a call in the ELS block store retry client
+    // the context holds the only reference
     THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&timer_context.timer, &timer);
 
     (void)interlocked_exchange(&g_hooks.hold_next_arm, 1);
