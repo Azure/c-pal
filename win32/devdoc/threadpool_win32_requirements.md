@@ -1,4 +1,4 @@
-﻿# `threadpool_win32` requirements
+# `threadpool_win32` requirements
 
 ## Overview
 
@@ -168,15 +168,19 @@ MOCKABLE_FUNCTION(, THANDLE(THREADPOOL_TIMER), threadpool_timer_start, THANDLE(T
 MOCKABLE_FUNCTION(, int, threadpool_timer_restart, THANDLE(THREADPOOL_TIMER), timer, uint32_t, start_delay_ms, uint32_t, timer_period_ms);
 ```
 
-`threadpool_timer_restart` changes the delay and period of an existing timer.
+`threadpool_timer_restart` changes the delay and period of an existing timer. It holds a reference to `timer` while it runs, because a timer callback can release the other references.
 
 **SRS_THREADPOOL_WIN32_42_019: [** If `timer` is `NULL`, `threadpool_timer_restart` shall fail and return a non-zero value. **]**
+
+**SRS_THREADPOOL_WIN32_42_033: [** `threadpool_timer_restart` shall acquire a reference to `timer` by calling `THANDLE_INITIALIZE`. **]**
 
 **SRS_THREADPOOL_WIN32_07_003: [** `threadpool_timer_restart` shall acquire an exclusive lock. **]**
 
 **SRS_THREADPOOL_WIN32_42_022: [** `threadpool_timer_restart` shall call `SetThreadpoolTimer`, passing negative `start_delay_ms` as `pftDueTime`, `timer_period_ms` as `msPeriod`, and 0 as `msWindowLength`. **]**
 
 **SRS_THREADPOOL_WIN32_07_004: [** `threadpool_timer_restart` shall release the exclusive lock.  **]**
+
+**SRS_THREADPOOL_WIN32_42_034: [** `threadpool_timer_restart` shall release its reference to `timer` by calling `THANDLE_ASSIGN` with `NULL`. **]**
 
 **SRS_THREADPOOL_WIN32_42_023: [** `threadpool_timer_restart` shall succeed and return 0. **]**
 
@@ -186,9 +190,11 @@ MOCKABLE_FUNCTION(, int, threadpool_timer_restart, THANDLE(THREADPOOL_TIMER), ti
 MOCKABLE_FUNCTION(, void, threadpool_timer_cancel, THANDLE(THREADPOOL_TIMER), timer);
 ```
 
-`threadpool_timer_cancel` stops the timer and waits for any pending callbacks. Afterward, the timer may be resumed with a new time by calling `threadpool_timer_restart` or cleaned up by calling `threadpool_timer_destroy`.
+`threadpool_timer_cancel` stops the timer and waits for any pending callbacks. Afterward, the timer may be resumed with a new time by calling `threadpool_timer_restart` or cleaned up by calling `threadpool_timer_destroy`. It holds a reference to `timer` while it runs, because the callback it waits for can release the other references.
 
 **SRS_THREADPOOL_WIN32_42_024: [** If `timer` is `NULL`, `threadpool_timer_cancel` shall fail and return. **]**
+
+**SRS_THREADPOOL_WIN32_42_035: [** `threadpool_timer_cancel` shall acquire a reference to `timer` by calling `THANDLE_INITIALIZE`. **]**
 
 **SRS_THREADPOOL_WIN32_42_029: [** If the current thread is running the callback of `timer`, `threadpool_timer_cancel` shall call `DisassociateCurrentThreadFromCallback` with the callback instance and clear the timer callback recorded for the current thread. **]**
 
@@ -199,6 +205,8 @@ MOCKABLE_FUNCTION(, void, threadpool_timer_cancel, THANDLE(THREADPOOL_TIMER), ti
 **SRS_THREADPOOL_WIN32_42_026: [** `threadpool_timer_cancel` shall call `WaitForThreadpoolTimerCallbacks`. **]**
 
 **SRS_THREADPOOL_WIN32_07_006: [** `threadpool_timer_cancel` shall release the exclusive lock. **]**
+
+**SRS_THREADPOOL_WIN32_42_036: [** `threadpool_timer_cancel` shall release its reference to `timer` by calling `THANDLE_ASSIGN` with `NULL`. **]**
 
 ### threadpool_timer_dispose
 

@@ -18,6 +18,8 @@ The lifetime of the execution engine should supersede the lifetime of the `threa
 
 A timer can be cancelled, or its last reference released, from its own callback. Neither waits for that callback, and the callback must not use the timer after releasing it. After a callback cancels its own timer, cancelling or releasing the timer on another thread may not wait for that callback.
 
+A callback can also release the last reference to its timer while `threadpool_timer_restart` or `threadpool_timer_cancel` runs on another thread: they hold their own reference to the timer while they run.
+
 Restarting a timer does not wait for a callback that is already running, so that callback can still be running when the timer fires again. A timer can be restarted from its own callback.
 
 ## Exposed API

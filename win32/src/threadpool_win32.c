@@ -484,7 +484,12 @@ int threadpool_timer_restart(THANDLE(THREADPOOL_TIMER) timer, uint32_t start_del
     }
     else
     {
-        THREADPOOL_TIMER * timer_content = THANDLE_GET_T(THREADPOOL_TIMER)(timer);
+        /* Codes_SRS_THREADPOOL_WIN32_42_033: [ threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+        // a callback of the timer can release the last other reference as soon as the timer is armed
+        THANDLE(THREADPOOL_TIMER) timer_reference = NULL;
+        THANDLE_INITIALIZE(THREADPOOL_TIMER)(&timer_reference, timer);
+
+        THREADPOOL_TIMER * timer_content = THANDLE_GET_T(THREADPOOL_TIMER)(timer_reference);
 
         /* Codes_SRS_THREADPOOL_WIN32_07_003: [ threadpool_timer_restart shall acquire an exclusive lock. ]*/
         srw_lock_ll_acquire_exclusive(&timer_content->timer_lock);
@@ -494,6 +499,9 @@ int threadpool_timer_restart(THANDLE(THREADPOOL_TIMER) timer, uint32_t start_del
 
         /* Codes_SRS_THREADPOOL_WIN32_07_004: [ threadpool_timer_restart shall release the exclusive lock. ]*/
         srw_lock_ll_release_exclusive(&timer_content->timer_lock);
+
+        /* Codes_SRS_THREADPOOL_WIN32_42_034: [ threadpool_timer_restart shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+        THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_reference, NULL);
 
         /* Codes_SRS_THREADPOOL_WIN32_42_023: [ threadpool_timer_restart shall succeed and return 0. ]*/
         result = 0;
@@ -511,7 +519,12 @@ void threadpool_timer_cancel(THANDLE(THREADPOOL_TIMER) timer)
     }
     else
     {
-        THREADPOOL_TIMER * timer_content = THANDLE_GET_T(THREADPOOL_TIMER)(timer);
+        /* Codes_SRS_THREADPOOL_WIN32_42_035: [ threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+        // the running callback that threadpool_timer_cancel waits for can release the last other reference
+        THANDLE(THREADPOOL_TIMER) timer_reference = NULL;
+        THANDLE_INITIALIZE(THREADPOOL_TIMER)(&timer_reference, timer);
+
+        THREADPOOL_TIMER * timer_content = THANDLE_GET_T(THREADPOOL_TIMER)(timer_reference);
 
         // Before taking the lock: a cancel on another thread can hold it while waiting for this callback
         threadpool_internal_disassociate_from_timer_callback(timer_content->timer);
@@ -523,5 +536,8 @@ void threadpool_timer_cancel(THANDLE(THREADPOOL_TIMER) timer)
 
         /*Codes_SRS_THREADPOOL_WIN32_07_006: [ threadpool_timer_cancel shall release the exclusive lock. ]*/
         srw_lock_ll_release_exclusive(&timer_content->timer_lock);
+
+        /* Codes_SRS_THREADPOOL_WIN32_42_036: [ threadpool_timer_cancel shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+        THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_reference, NULL);
     }
 }

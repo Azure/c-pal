@@ -210,6 +210,26 @@ static void hook_test_work_function_cancel_and_release_timer(void* context)
     THANDLE_ASSIGN(THREADPOOL_TIMER)(&g_work_function_data.timer, NULL);
 }
 
+static void hook_mocked_SetThreadpoolTimer_callback_releases_timer(PTP_TIMER pti, PFILETIME pftDueTime, DWORD msPeriod, DWORD msWindowLength)
+{
+    (void)pti;
+    (void)msPeriod;
+    (void)msWindowLength;
+    if (pftDueTime != NULL)
+    {
+        // the armed timer fires and its callback releases the reference held by the test
+        THANDLE_ASSIGN(THREADPOOL_TIMER)(&g_work_function_data.timer, NULL);
+    }
+}
+
+static void hook_mocked_WaitForThreadpoolTimerCallbacks_callback_releases_timer(PTP_TIMER pti, BOOL fCancelPendingCallbacks)
+{
+    (void)pti;
+    (void)fCancelPendingCallbacks;
+    // the running callback releases the reference held by the test
+    THANDLE_ASSIGN(THREADPOOL_TIMER)(&g_work_function_data.timer, NULL);
+}
+
 static THANDLE(THREADPOOL) test_create_threadpool(PTP_CALLBACK_ENVIRON* cbe)
 {
     STRICT_EXPECTED_CALL(mocked_InitializeThreadpoolEnvironment(IGNORED_ARG))
@@ -278,6 +298,8 @@ TEST_FUNCTION_INITIALIZE(method_init)
     umock_c_reset_all_calls();
     umock_c_negative_tests_init();
     REGISTER_GLOBAL_MOCK_HOOK(test_work_function, NULL);
+    REGISTER_GLOBAL_MOCK_HOOK(mocked_SetThreadpoolTimer, NULL);
+    REGISTER_GLOBAL_MOCK_HOOK(mocked_WaitForThreadpoolTimerCallbacks, NULL);
 }
 
 TEST_FUNCTION_CLEANUP(method_cleanup)
@@ -917,9 +939,11 @@ TEST_FUNCTION(threadpool_timer_restart_with_NULL_timer_fails)
     ASSERT_ARE_NOT_EQUAL(int, 0, result);
 }
 
+/* Tests_SRS_THREADPOOL_WIN32_42_033: [ threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
 /* Tests_SRS_THREADPOOL_WIN32_07_003: [ threadpool_timer_restart shall acquire an exclusive lock. ]*/
 /* Tests_SRS_THREADPOOL_WIN32_42_022: [ threadpool_timer_restart shall call SetThreadpoolTimer, passing negative start_delay_ms as pftDueTime, timer_period_ms as msPeriod, and 0 as msWindowLength. ]*/
 /* Tests_SRS_THREADPOOL_WIN32_07_004: [ threadpool_timer_restart shall release the exclusive lock. ]*/
+/* Tests_SRS_THREADPOOL_WIN32_42_034: [ threadpool_timer_restart shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
 /* Tests_SRS_THREADPOOL_WIN32_42_023: [ threadpool_timer_restart shall succeed and return 0. ]*/
 TEST_FUNCTION(threadpool_timer_restart_succeeds)
 {
@@ -936,10 +960,13 @@ TEST_FUNCTION(threadpool_timer_restart_succeeds)
     filetime_expected.dwHighDateTime = ularge_due_time.HighPart;
     filetime_expected.dwLowDateTime = ularge_due_time.LowPart;
 
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(IGNORED_ARG, &filetime_expected, 1000, 0))
         .ValidateArgumentValue_pti(&ptp_timer);
     STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG))
+        .SetReturn(1);
 
     // act
     int result = threadpool_timer_restart(timer_instance, 43, 1000);
@@ -950,6 +977,46 @@ TEST_FUNCTION(threadpool_timer_restart_succeeds)
 
     // cleanup
     THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_instance, NULL);
+    THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
+}
+
+/* Tests_SRS_THREADPOOL_WIN32_42_033: [ threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/* Tests_SRS_THREADPOOL_WIN32_42_034: [ threadpool_timer_restart shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+TEST_FUNCTION(threadpool_timer_restart_disposes_the_timer_after_releasing_the_lock_when_a_timer_callback_released_the_other_reference)
+{
+    // arrange
+    THANDLE(THREADPOOL) threadpool = NULL;
+    PTP_TIMER_CALLBACK test_timer_callback;
+    PVOID test_timer_callback_context;
+    PTP_TIMER ptp_timer;
+    THANDLE(THREADPOOL_TIMER) timer_instance = test_create_threadpool_and_start_timer(42, 2000, (void*)0x4243, &threadpool, &ptp_timer, &test_timer_callback, &test_timer_callback_context);
+    THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&g_work_function_data.timer, &timer_instance);
+    REGISTER_GLOBAL_MOCK_HOOK(mocked_SetThreadpoolTimer, hook_mocked_SetThreadpoolTimer_callback_releases_timer);
+
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, IGNORED_ARG, 0, 0));
+    // the callback releases the reference held by the test
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG))
+        .SetReturn(1);
+    STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, NULL, 0, 0));
+    STRICT_EXPECTED_CALL(mocked_WaitForThreadpoolTimerCallbacks(ptp_timer, TRUE));
+    STRICT_EXPECTED_CALL(mocked_CloseThreadpoolTimer(ptp_timer));
+    STRICT_EXPECTED_CALL(srw_lock_ll_deinit(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+
+    // act
+    // like a caller whose only reference to the timer can be released by the timer callback
+    int result = threadpool_timer_restart(g_work_function_data.timer, 0, 0);
+
+    // assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    ASSERT_ARE_EQUAL(int, 0, result);
+    ASSERT_IS_NULL(g_work_function_data.timer);
+
+    // cleanup
     THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
 }
 
@@ -967,10 +1034,12 @@ TEST_FUNCTION(threadpool_timer_cancel_with_NULL_timer_fails)
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 }
 
+/*Tests_SRS_THREADPOOL_WIN32_42_035: [ threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
 /*Tests_SRS_THREADPOOL_WIN32_07_005: [ threadpool_timer_cancel shall acquire an exclusive lock. ]*/
 /*Tests_SRS_THREADPOOL_WIN32_42_025: [ threadpool_timer_cancel shall call SetThreadpoolTimer with NULL for pftDueTime and 0 for msPeriod and msWindowLength to cancel ongoing timers. ]*/
 /*Tests_SRS_THREADPOOL_WIN32_42_026: [ threadpool_timer_cancel shall call WaitForThreadpoolTimerCallbacks. ]*/
 /*Tests_SRS_THREADPOOL_WIN32_07_006: [ threadpool_timer_cancel shall release the exclusive lock. ]*/
+/*Tests_SRS_THREADPOOL_WIN32_42_036: [ threadpool_timer_cancel shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
 TEST_FUNCTION(threadpool_timer_cancel_succeeds)
 {
     // arrange
@@ -980,10 +1049,13 @@ TEST_FUNCTION(threadpool_timer_cancel_succeeds)
     PTP_TIMER ptp_timer;
     THANDLE(THREADPOOL_TIMER) timer_instance = test_create_threadpool_and_start_timer(42, 2000, (void*)0x4243, &threadpool, &ptp_timer, &test_timer_callback, &test_timer_callback_context);
 
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, NULL, 0, 0));
     STRICT_EXPECTED_CALL(mocked_WaitForThreadpoolTimerCallbacks(ptp_timer, TRUE));
     STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG))
+        .SetReturn(1);
 
     // act
     threadpool_timer_cancel(timer_instance);
@@ -993,6 +1065,46 @@ TEST_FUNCTION(threadpool_timer_cancel_succeeds)
 
     // cleanup
     THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_instance, NULL);
+    THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
+}
+
+/*Tests_SRS_THREADPOOL_WIN32_42_035: [ threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_WIN32_42_036: [ threadpool_timer_cancel shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+TEST_FUNCTION(threadpool_timer_cancel_disposes_the_timer_after_releasing_the_lock_when_the_callback_it_waits_for_released_the_other_reference)
+{
+    // arrange
+    THANDLE(THREADPOOL) threadpool = NULL;
+    PTP_TIMER_CALLBACK test_timer_callback;
+    PVOID test_timer_callback_context;
+    PTP_TIMER ptp_timer;
+    THANDLE(THREADPOOL_TIMER) timer_instance = test_create_threadpool_and_start_timer(42, 2000, (void*)0x4243, &threadpool, &ptp_timer, &test_timer_callback, &test_timer_callback_context);
+    THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&g_work_function_data.timer, &timer_instance);
+    REGISTER_GLOBAL_MOCK_HOOK(mocked_WaitForThreadpoolTimerCallbacks, hook_mocked_WaitForThreadpoolTimerCallbacks_callback_releases_timer);
+
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, NULL, 0, 0));
+    STRICT_EXPECTED_CALL(mocked_WaitForThreadpoolTimerCallbacks(ptp_timer, TRUE));
+    // the callback releases the reference held by the test
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG))
+        .SetReturn(1);
+    STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, NULL, 0, 0));
+    STRICT_EXPECTED_CALL(mocked_WaitForThreadpoolTimerCallbacks(ptp_timer, TRUE));
+    STRICT_EXPECTED_CALL(mocked_CloseThreadpoolTimer(ptp_timer));
+    STRICT_EXPECTED_CALL(srw_lock_ll_deinit(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(free(IGNORED_ARG));
+
+    // act
+    // like a caller whose only reference to the timer can be released by the timer callback
+    threadpool_timer_cancel(g_work_function_data.timer);
+
+    // assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    ASSERT_IS_NULL(g_work_function_data.timer);
+
+    // cleanup
     THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
 }
 
@@ -1154,11 +1266,14 @@ TEST_FUNCTION(on_timer_callback_cancelling_its_timer_disassociates_the_thread_be
     REGISTER_GLOBAL_MOCK_HOOK(test_work_function, hook_test_work_function_cancel_timer);
 
     STRICT_EXPECTED_CALL(test_work_function((void*)0x4243));
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_DisassociateCurrentThreadFromCallback(test_callback_instance));
     STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, NULL, 0, 0));
     STRICT_EXPECTED_CALL(mocked_WaitForThreadpoolTimerCallbacks(ptp_timer, TRUE));
     STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG))
+        .SetReturn(1);
 
     // act
     test_timer_callback(test_callback_instance, test_timer_callback_context, ptp_timer);
@@ -1185,11 +1300,14 @@ TEST_FUNCTION(on_timer_callback_cancelling_and_releasing_its_timer_disassociates
     REGISTER_GLOBAL_MOCK_HOOK(test_work_function, hook_test_work_function_cancel_and_release_timer);
 
     STRICT_EXPECTED_CALL(test_work_function((void*)0x4243));
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_DisassociateCurrentThreadFromCallback(test_callback_instance));
     STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, NULL, 0, 0));
     STRICT_EXPECTED_CALL(mocked_WaitForThreadpoolTimerCallbacks(ptp_timer, TRUE));
     STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG))
+        .SetReturn(1);
     STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, NULL, 0, 0));
     STRICT_EXPECTED_CALL(mocked_WaitForThreadpoolTimerCallbacks(ptp_timer, TRUE));
@@ -1257,10 +1375,13 @@ TEST_FUNCTION(threadpool_timer_cancel_after_the_timer_callback_returned_does_not
     test_timer_callback(test_callback_instance, test_timer_callback_context, ptp_timer);
     umock_c_reset_all_calls();
 
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
     STRICT_EXPECTED_CALL(mocked_SetThreadpoolTimer(ptp_timer, NULL, 0, 0));
     STRICT_EXPECTED_CALL(mocked_WaitForThreadpoolTimerCallbacks(ptp_timer, TRUE));
     STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG))
+        .SetReturn(1);
 
     // act
     threadpool_timer_cancel(timer_instance);
