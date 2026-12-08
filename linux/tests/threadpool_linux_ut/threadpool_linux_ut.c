@@ -76,6 +76,61 @@ static void test_work_function_cancelling_its_timer(void* context)
     threadpool_timer_cancel(*timer);
 }
 
+static void test_work_function_restarting_its_timer(void* context)
+{
+    THANDLE(THREADPOOL_TIMER)* timer = context;
+    ASSERT_ARE_EQUAL(int, 0, threadpool_timer_restart(*timer, 0, 0));
+}
+
+static void test_work_function_cancelling_and_restarting_its_timer(void* context)
+{
+    THANDLE(THREADPOOL_TIMER)* timer = context;
+    threadpool_timer_cancel(*timer);
+    ASSERT_ARE_EQUAL(int, 0, threadpool_timer_restart(*timer, 0, 0));
+}
+
+typedef struct TIMER_REPLACED_FROM_CALLBACK_CONTEXT_TAG
+{
+    THANDLE(THREADPOOL) threadpool;
+    THANDLE(THREADPOOL_TIMER) timer;
+    THANDLE(THREADPOOL_TIMER) new_timer;
+} TIMER_REPLACED_FROM_CALLBACK_CONTEXT;
+
+static void* freed_block_to_reuse;
+
+static void hook_free_keeping_the_block(void* ptr)
+{
+    freed_block_to_reuse = ptr;
+}
+
+static void* hook_malloc_reusing_the_freed_block(size_t size)
+{
+    void* result;
+    if (freed_block_to_reuse == NULL)
+    {
+        result = real_gballoc_hl_malloc(size);
+    }
+    else
+    {
+        result = freed_block_to_reuse;
+        freed_block_to_reuse = NULL;
+    }
+    return result;
+}
+
+static void test_work_function_releasing_its_timer_and_restarting_a_new_one(void* context)
+{
+    TIMER_REPLACED_FROM_CALLBACK_CONTEXT* replace_context = context;
+
+    THANDLE_ASSIGN(THREADPOOL_TIMER)(&replace_context->timer, NULL);
+
+    // the malloc and free hooks of the test give the new timer the memory of the released one
+    THANDLE(THREADPOOL_TIMER) new_timer = threadpool_timer_start(replace_context->threadpool, TEST_START_DELAY_MS, TEST_TIMER_PERIOD_MS, test_work_function, test_work_function_context);
+    ASSERT_IS_NOT_NULL(new_timer);
+    THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&replace_context->new_timer, &new_timer);
+    ASSERT_ARE_EQUAL(int, 0, threadpool_timer_restart(replace_context->new_timer, 0, 0));
+}
+
 // THANDLE(T) is a const pointer, so it is kept in a struct to be writable
 static struct
 {
@@ -309,14 +364,19 @@ static void setup_threadpool_timer_dispose_expectations(void)
     STRICT_EXPECTED_CALL(free(IGNORED_ARG));
 }
 
-static void setup_threadpool_timer_cancel_expectations(void)
+static void setup_threadpool_timer_cancel_from_its_callback_expectations(void)
 {
-    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(execution_engine_linux_disassociate_current_thread_from_timer(test_timer));
     STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(captured_timer_lock));
     STRICT_EXPECTED_CALL(execution_engine_linux_cancel_timer(test_timer));
     STRICT_EXPECTED_CALL(execution_engine_linux_wait_for_timer(test_timer, true));
     STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(captured_timer_lock));
+}
+
+static void setup_threadpool_timer_cancel_expectations(void)
+{
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    setup_threadpool_timer_cancel_from_its_callback_expectations();
     STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
 }
 
@@ -387,6 +447,8 @@ TEST_FUNCTION_INITIALIZE(method_init)
 
     REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_set_timer, NULL);
     REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_wait_for_timer, NULL);
+    REGISTER_GBALLOC_HL_GLOBAL_MOCK_HOOK();
+    freed_block_to_reuse = NULL;
 }
 
 TEST_FUNCTION_CLEANUP(method_cleanup)
@@ -1420,11 +1482,11 @@ TEST_FUNCTION(threadpool_timer_restart_with_NULL_timer_fails)
     ASSERT_ARE_NOT_EQUAL(int, 0, result);
 }
 
-/*Tests_SRS_THREADPOOL_LINUX_42_116: [ threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_044: [ threadpool_timer_restart shall acquire the timer lock exclusively by calling srw_lock_ll_acquire_exclusive. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_045: [ threadpool_timer_restart shall re-arm the timer by calling execution_engine_linux_set_timer with start_delay_ms and timer_period_ms. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_046: [ threadpool_timer_restart shall release the timer lock by calling srw_lock_ll_release_exclusive. ]*/
-/*Tests_SRS_THREADPOOL_LINUX_42_117: [ threadpool_timer_restart shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_117: [ If threadpool_timer_restart acquired a reference to timer, threadpool_timer_restart shall release it by calling THANDLE_ASSIGN with NULL. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_047: [ threadpool_timer_restart shall succeed and return 0. ]*/
 TEST_FUNCTION(threadpool_timer_restart_succeeds)
 {
@@ -1450,11 +1512,11 @@ TEST_FUNCTION(threadpool_timer_restart_succeeds)
     THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
 }
 
-/*Tests_SRS_THREADPOOL_LINUX_42_116: [ threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_044: [ threadpool_timer_restart shall acquire the timer lock exclusively by calling srw_lock_ll_acquire_exclusive. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_045: [ threadpool_timer_restart shall re-arm the timer by calling execution_engine_linux_set_timer with start_delay_ms and timer_period_ms. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_046: [ threadpool_timer_restart shall release the timer lock by calling srw_lock_ll_release_exclusive. ]*/
-/*Tests_SRS_THREADPOOL_LINUX_42_117: [ threadpool_timer_restart shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_117: [ If threadpool_timer_restart acquired a reference to timer, threadpool_timer_restart shall release it by calling THANDLE_ASSIGN with NULL. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_047: [ threadpool_timer_restart shall succeed and return 0. ]*/
 TEST_FUNCTION(threadpool_timer_restart_after_threadpool_timer_cancel_succeeds)
 {
@@ -1481,8 +1543,8 @@ TEST_FUNCTION(threadpool_timer_restart_after_threadpool_timer_cancel_succeeds)
     THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
 }
 
-/*Tests_SRS_THREADPOOL_LINUX_42_116: [ threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
-/*Tests_SRS_THREADPOOL_LINUX_42_117: [ threadpool_timer_restart shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_117: [ If threadpool_timer_restart acquired a reference to timer, threadpool_timer_restart shall release it by calling THANDLE_ASSIGN with NULL. ]*/
 TEST_FUNCTION(threadpool_timer_restart_disposes_the_timer_after_releasing_the_lock_when_a_timer_callback_released_the_other_reference)
 {
     ///arrange
@@ -1526,13 +1588,13 @@ TEST_FUNCTION(threadpool_timer_cancel_with_NULL_timer_returns)
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 }
 
-/*Tests_SRS_THREADPOOL_LINUX_42_118: [ threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_118: [ If the current thread is not running the callback of timer, threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_115: [ Before acquiring the timer lock, threadpool_timer_cancel shall call execution_engine_linux_disassociate_current_thread_from_timer, so that it does not wait for the timer callback running on the current thread. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_049: [ threadpool_timer_cancel shall acquire the timer lock exclusively by calling srw_lock_ll_acquire_exclusive. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_050: [ threadpool_timer_cancel shall disarm the timer by calling execution_engine_linux_cancel_timer. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_051: [ threadpool_timer_cancel shall drop the callbacks that have not started and wait for the running callback by calling execution_engine_linux_wait_for_timer with cancel_pending set to true. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_052: [ threadpool_timer_cancel shall release the timer lock by calling srw_lock_ll_release_exclusive. ]*/
-/*Tests_SRS_THREADPOOL_LINUX_42_119: [ threadpool_timer_cancel shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_119: [ If threadpool_timer_cancel acquired a reference to timer, threadpool_timer_cancel shall release it by calling THANDLE_ASSIGN with NULL. ]*/
 TEST_FUNCTION(threadpool_timer_cancel_succeeds)
 {
     ///arrange
@@ -1552,8 +1614,8 @@ TEST_FUNCTION(threadpool_timer_cancel_succeeds)
     THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
 }
 
-/*Tests_SRS_THREADPOOL_LINUX_42_118: [ threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
-/*Tests_SRS_THREADPOOL_LINUX_42_119: [ threadpool_timer_cancel shall release its reference to timer by calling THANDLE_ASSIGN with NULL. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_118: [ If the current thread is not running the callback of timer, threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_119: [ If threadpool_timer_cancel acquired a reference to timer, threadpool_timer_cancel shall release it by calling THANDLE_ASSIGN with NULL. ]*/
 TEST_FUNCTION(threadpool_timer_cancel_disposes_the_timer_after_releasing_the_lock_when_the_callback_it_waits_for_released_the_other_reference)
 {
     ///arrange
@@ -1584,6 +1646,9 @@ TEST_FUNCTION(threadpool_timer_cancel_disposes_the_timer_after_releasing_the_loc
     THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
 }
 
+/*Tests_SRS_THREADPOOL_LINUX_42_120: [ Before calling work_function, on_timer_callback shall record the timer as the timer callback running on the current thread. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_118: [ If the current thread is not running the callback of timer, threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_119: [ If threadpool_timer_cancel acquired a reference to timer, threadpool_timer_cancel shall release it by calling THANDLE_ASSIGN with NULL. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_115: [ Before acquiring the timer lock, threadpool_timer_cancel shall call execution_engine_linux_disassociate_current_thread_from_timer, so that it does not wait for the timer callback running on the current thread. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_113: [ After work_function returns, on_timer_callback shall decrement the count of outstanding callbacks of the threadpool by calling interlocked_decrement, without accessing the timer, which work_function can release. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_111: [ If the count of outstanding callbacks reached 0, on_timer_callback shall wake the threads waiting for it by calling wake_by_address_all. ]*/
@@ -1596,7 +1661,7 @@ TEST_FUNCTION(threadpool_timer_cancel_from_the_timer_callback_disassociates_the_
     THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&timer, &started_timer);
 
     STRICT_EXPECTED_CALL(interlocked_increment(captured_outstanding_callback_count));
-    setup_threadpool_timer_cancel_expectations();
+    setup_threadpool_timer_cancel_from_its_callback_expectations();
     STRICT_EXPECTED_CALL(interlocked_decrement(captured_outstanding_callback_count));
     STRICT_EXPECTED_CALL(wake_by_address_all(captured_outstanding_callback_count));
 
@@ -1611,6 +1676,136 @@ TEST_FUNCTION(threadpool_timer_cancel_from_the_timer_callback_disassociates_the_
     ///cleanup
     THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer, NULL);
     THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
+}
+
+/*Tests_SRS_THREADPOOL_LINUX_42_120: [ Before calling work_function, on_timer_callback shall record the timer as the timer callback running on the current thread. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_117: [ If threadpool_timer_restart acquired a reference to timer, threadpool_timer_restart shall release it by calling THANDLE_ASSIGN with NULL. ]*/
+TEST_FUNCTION(threadpool_timer_restart_from_the_timer_callback_does_not_acquire_a_reference)
+{
+    ///arrange
+    THANDLE(THREADPOOL) threadpool = test_create_threadpool();
+    THANDLE(THREADPOOL_TIMER) timer;
+    THANDLE(THREADPOOL_TIMER) started_timer = test_start_timer_with_work_function(threadpool, test_work_function_restarting_its_timer, (void*)&timer);
+    THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&timer, &started_timer);
+
+    STRICT_EXPECTED_CALL(interlocked_increment(captured_outstanding_callback_count));
+    STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(captured_timer_lock));
+    STRICT_EXPECTED_CALL(execution_engine_linux_set_timer(test_timer, 0, 0));
+    STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(captured_timer_lock));
+    STRICT_EXPECTED_CALL(interlocked_decrement(captured_outstanding_callback_count));
+    STRICT_EXPECTED_CALL(wake_by_address_all(captured_outstanding_callback_count));
+
+    ///act
+    captured_timer_function(captured_timer_function_context);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    ///cleanup
+    THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer, NULL);
+    THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
+}
+
+/*Tests_SRS_THREADPOOL_LINUX_42_121: [ After work_function returns, on_timer_callback shall clear the timer callback recorded for the current thread. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+TEST_FUNCTION(threadpool_timer_restart_after_the_timer_callback_returned_acquires_a_reference)
+{
+    ///arrange
+    THANDLE(THREADPOOL) threadpool = test_create_threadpool();
+    THANDLE(THREADPOOL_TIMER) timer = test_start_timer(threadpool, test_work_function_context);
+    captured_timer_function(captured_timer_function_context);
+    umock_c_reset_all_calls();
+
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(captured_timer_lock));
+    STRICT_EXPECTED_CALL(execution_engine_linux_set_timer(test_timer, 0, 0));
+    STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(captured_timer_lock));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
+
+    ///act
+    int result = threadpool_timer_restart(timer, 0, 0);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    ASSERT_ARE_EQUAL(int, 0, result);
+
+    ///cleanup
+    THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer, NULL);
+    THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
+}
+
+/*Tests_SRS_THREADPOOL_LINUX_42_123: [ If the current thread is running the callback of timer, threadpool_timer_cancel shall clear the timer callback recorded for the current thread. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_117: [ If threadpool_timer_restart acquired a reference to timer, threadpool_timer_restart shall release it by calling THANDLE_ASSIGN with NULL. ]*/
+TEST_FUNCTION(threadpool_timer_restart_from_the_timer_callback_after_cancelling_the_timer_acquires_a_reference)
+{
+    ///arrange
+    THANDLE(THREADPOOL) threadpool = test_create_threadpool();
+    THANDLE(THREADPOOL_TIMER) timer;
+    THANDLE(THREADPOOL_TIMER) started_timer = test_start_timer_with_work_function(threadpool, test_work_function_cancelling_and_restarting_its_timer, (void*)&timer);
+    THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&timer, &started_timer);
+
+    STRICT_EXPECTED_CALL(interlocked_increment(captured_outstanding_callback_count));
+    setup_threadpool_timer_cancel_from_its_callback_expectations();
+    // the thread was disassociated from the timer callback by the cancel
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(captured_timer_lock));
+    STRICT_EXPECTED_CALL(execution_engine_linux_set_timer(test_timer, 0, 0));
+    STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(captured_timer_lock));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(captured_outstanding_callback_count));
+    STRICT_EXPECTED_CALL(wake_by_address_all(captured_outstanding_callback_count));
+
+    ///act
+    captured_timer_function(captured_timer_function_context);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    ///cleanup
+    THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer, NULL);
+    THANDLE_ASSIGN(THREADPOOL)(&threadpool, NULL);
+}
+
+/*Tests_SRS_THREADPOOL_LINUX_42_122: [ If the current thread is running the callback of the timer, threadpool_timer_dispose shall clear the timer callback recorded for the current thread. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+/*Tests_SRS_THREADPOOL_LINUX_42_117: [ If threadpool_timer_restart acquired a reference to timer, threadpool_timer_restart shall release it by calling THANDLE_ASSIGN with NULL. ]*/
+TEST_FUNCTION(threadpool_timer_restart_of_a_new_timer_at_the_address_of_the_timer_released_by_the_callback_acquires_a_reference)
+{
+    ///arrange
+    TIMER_REPLACED_FROM_CALLBACK_CONTEXT replace_context;
+    THANDLE(THREADPOOL) threadpool = test_create_threadpool();
+    THANDLE(THREADPOOL_TIMER) started_timer = test_start_timer_with_work_function(threadpool, test_work_function_releasing_its_timer_and_restarting_a_new_one, &replace_context);
+    THANDLE_INITIALIZE_MOVE(THREADPOOL)(&replace_context.threadpool, &threadpool);
+    THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&replace_context.timer, &started_timer);
+    THANDLE_INITIALIZE(THREADPOOL_TIMER)(&replace_context.new_timer, NULL);
+    REGISTER_GLOBAL_MOCK_HOOK(free, hook_free_keeping_the_block);
+    REGISTER_GLOBAL_MOCK_HOOK(malloc, hook_malloc_reusing_the_freed_block);
+
+    STRICT_EXPECTED_CALL(interlocked_increment(captured_outstanding_callback_count));
+    setup_threadpool_timer_dispose_expectations();
+    setup_threadpool_timer_start_expectations(TEST_START_DELAY_MS, TEST_TIMER_PERIOD_MS);
+    STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(execution_engine_linux_set_timer(test_timer, 0, 0));
+    STRICT_EXPECTED_CALL(srw_lock_ll_release_exclusive(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(interlocked_decrement(captured_outstanding_callback_count));
+    STRICT_EXPECTED_CALL(wake_by_address_all(captured_outstanding_callback_count));
+
+    ///act
+    captured_timer_function(captured_timer_function_context);
+
+    ///assert
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    ASSERT_IS_NULL(replace_context.timer);
+    ASSERT_IS_NOT_NULL(replace_context.new_timer);
+
+    ///cleanup
+    REGISTER_GBALLOC_HL_GLOBAL_MOCK_HOOK();
+    THANDLE_ASSIGN(THREADPOOL_TIMER)(&replace_context.new_timer, NULL);
+    THANDLE_ASSIGN(THREADPOOL)(&replace_context.threadpool, NULL);
 }
 
 /* threadpool_timer_dispose */

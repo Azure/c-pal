@@ -237,7 +237,11 @@ static void on_timer_callback(void* context);
 
 **SRS_THREADPOOL_LINUX_42_112: [** `on_timer_callback` shall increment the count of outstanding callbacks of the threadpool by calling `interlocked_increment`. **]**
 
+**SRS_THREADPOOL_LINUX_42_120: [** Before calling `work_function`, `on_timer_callback` shall record the timer as the timer callback running on the current thread. **]**
+
 **SRS_THREADPOOL_LINUX_42_042: [** `on_timer_callback` shall call the `work_function` of the timer with its `work_function_context`. **]**
+
+**SRS_THREADPOOL_LINUX_42_121: [** After `work_function` returns, `on_timer_callback` shall clear the timer callback recorded for the current thread. **]**
 
 **SRS_THREADPOOL_LINUX_42_113: [** After `work_function` returns, `on_timer_callback` shall decrement the count of outstanding callbacks of the threadpool by calling `interlocked_decrement`, without accessing the timer, which `work_function` can release. **]**
 
@@ -249,11 +253,11 @@ static void on_timer_callback(void* context);
 MOCKABLE_FUNCTION(, int, threadpool_timer_restart, THANDLE(THREADPOOL_TIMER), timer, uint32_t, start_delay_ms, uint32_t, timer_period_ms);
 ```
 
-`threadpool_timer_restart` changes the delay and period of an existing timer. It does not wait for a running callback, so it can be called from the timer's own callback. It holds a reference to `timer` while it runs, because a timer callback can release the other references.
+`threadpool_timer_restart` changes the delay and period of an existing timer. It does not wait for a running callback, so it can be called from the timer's own callback. Unless it runs on the timer's own callback, it holds a reference to `timer` while it runs, because a timer callback can release the other references.
 
 **SRS_THREADPOOL_LINUX_42_043: [** If `timer` is `NULL`, `threadpool_timer_restart` shall fail and return a non-zero value. **]**
 
-**SRS_THREADPOOL_LINUX_42_116: [** `threadpool_timer_restart` shall acquire a reference to `timer` by calling `THANDLE_INITIALIZE`. **]**
+**SRS_THREADPOOL_LINUX_42_116: [** If the current thread is not running the callback of `timer`, `threadpool_timer_restart` shall acquire a reference to `timer` by calling `THANDLE_INITIALIZE`. **]**
 
 **SRS_THREADPOOL_LINUX_42_044: [** `threadpool_timer_restart` shall acquire the timer lock exclusively by calling `srw_lock_ll_acquire_exclusive`. **]**
 
@@ -261,7 +265,7 @@ MOCKABLE_FUNCTION(, int, threadpool_timer_restart, THANDLE(THREADPOOL_TIMER), ti
 
 **SRS_THREADPOOL_LINUX_42_046: [** `threadpool_timer_restart` shall release the timer lock by calling `srw_lock_ll_release_exclusive`. **]**
 
-**SRS_THREADPOOL_LINUX_42_117: [** `threadpool_timer_restart` shall release its reference to `timer` by calling `THANDLE_ASSIGN` with `NULL`. **]**
+**SRS_THREADPOOL_LINUX_42_117: [** If `threadpool_timer_restart` acquired a reference to `timer`, `threadpool_timer_restart` shall release it by calling `THANDLE_ASSIGN` with `NULL`. **]**
 
 **SRS_THREADPOOL_LINUX_42_047: [** `threadpool_timer_restart` shall succeed and return 0. **]**
 
@@ -271,11 +275,13 @@ MOCKABLE_FUNCTION(, int, threadpool_timer_restart, THANDLE(THREADPOOL_TIMER), ti
 MOCKABLE_FUNCTION(, void, threadpool_timer_cancel, THANDLE(THREADPOOL_TIMER), timer);
 ```
 
-`threadpool_timer_cancel` stops the timer and waits for its running callback, unless it is called from that callback. The timer can be started again with `threadpool_timer_restart`. It holds a reference to `timer` while it runs, because the callback it waits for can release the other references.
+`threadpool_timer_cancel` stops the timer and waits for its running callback, unless it is called from that callback. The timer can be started again with `threadpool_timer_restart`. Unless it runs on the timer's own callback, it holds a reference to `timer` while it runs, because the callback it waits for can release the other references.
 
 **SRS_THREADPOOL_LINUX_42_048: [** If `timer` is `NULL`, `threadpool_timer_cancel` shall return. **]**
 
-**SRS_THREADPOOL_LINUX_42_118: [** `threadpool_timer_cancel` shall acquire a reference to `timer` by calling `THANDLE_INITIALIZE`. **]**
+**SRS_THREADPOOL_LINUX_42_118: [** If the current thread is not running the callback of `timer`, `threadpool_timer_cancel` shall acquire a reference to `timer` by calling `THANDLE_INITIALIZE`. **]**
+
+**SRS_THREADPOOL_LINUX_42_123: [** If the current thread is running the callback of `timer`, `threadpool_timer_cancel` shall clear the timer callback recorded for the current thread. **]**
 
 **SRS_THREADPOOL_LINUX_42_115: [** Before acquiring the timer lock, `threadpool_timer_cancel` shall call `execution_engine_linux_disassociate_current_thread_from_timer`, so that it does not wait for the timer callback running on the current thread. **]**
 
@@ -287,7 +293,7 @@ MOCKABLE_FUNCTION(, void, threadpool_timer_cancel, THANDLE(THREADPOOL_TIMER), ti
 
 **SRS_THREADPOOL_LINUX_42_052: [** `threadpool_timer_cancel` shall release the timer lock by calling `srw_lock_ll_release_exclusive`. **]**
 
-**SRS_THREADPOOL_LINUX_42_119: [** `threadpool_timer_cancel` shall release its reference to `timer` by calling `THANDLE_ASSIGN` with `NULL`. **]**
+**SRS_THREADPOOL_LINUX_42_119: [** If `threadpool_timer_cancel` acquired a reference to `timer`, `threadpool_timer_cancel` shall release it by calling `THANDLE_ASSIGN` with `NULL`. **]**
 
 ### threadpool_timer_dispose
 
@@ -298,6 +304,8 @@ static void threadpool_timer_dispose(THREADPOOL_TIMER* timer);
 `threadpool_timer_dispose` is called when the last reference to the timer is released. It can run on the timer's own callback; it then does not wait for that callback.
 
 **SRS_THREADPOOL_LINUX_42_114: [** `threadpool_timer_dispose` shall call `execution_engine_linux_disassociate_current_thread_from_timer`, so that it does not wait for the timer callback running on the current thread. **]**
+
+**SRS_THREADPOOL_LINUX_42_122: [** If the current thread is running the callback of the timer, `threadpool_timer_dispose` shall clear the timer callback recorded for the current thread. **]**
 
 **SRS_THREADPOOL_LINUX_42_053: [** `threadpool_timer_dispose` shall disarm the timer by calling `execution_engine_linux_cancel_timer`. **]**
 
