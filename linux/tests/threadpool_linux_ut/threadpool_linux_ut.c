@@ -93,38 +93,18 @@ typedef struct TIMER_REPLACED_FROM_CALLBACK_CONTEXT_TAG
 {
     THANDLE(THREADPOOL) threadpool;
     THANDLE(THREADPOOL_TIMER) timer;
+    const void* released_timer_address;
     THANDLE(THREADPOOL_TIMER) new_timer;
 } TIMER_REPLACED_FROM_CALLBACK_CONTEXT;
-
-static void* freed_block_to_reuse;
-
-static void hook_free_keeping_the_block(void* ptr)
-{
-    freed_block_to_reuse = ptr;
-}
-
-static void* hook_malloc_reusing_the_freed_block(size_t size)
-{
-    void* result;
-    if (freed_block_to_reuse == NULL)
-    {
-        result = real_gballoc_hl_malloc(size);
-    }
-    else
-    {
-        result = freed_block_to_reuse;
-        freed_block_to_reuse = NULL;
-    }
-    return result;
-}
 
 static void test_work_function_releasing_its_timer_and_restarting_a_new_one(void* context)
 {
     TIMER_REPLACED_FROM_CALLBACK_CONTEXT* replace_context = context;
 
+    replace_context->released_timer_address = replace_context->timer;
     THANDLE_ASSIGN(THREADPOOL_TIMER)(&replace_context->timer, NULL);
 
-    // the malloc and free hooks of the test give the new timer the memory of the released one
+    // the allocator gives the new timer the block of the released one, which the test asserts
     THANDLE(THREADPOOL_TIMER) new_timer = threadpool_timer_start(replace_context->threadpool, TEST_START_DELAY_MS, TEST_TIMER_PERIOD_MS, test_work_function, test_work_function_context);
     ASSERT_IS_NOT_NULL(new_timer);
     THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&replace_context->new_timer, &new_timer);
@@ -135,23 +115,31 @@ static void test_work_function_releasing_its_timer_and_restarting_a_new_one(void
 static struct
 {
     THANDLE(THREADPOOL_TIMER) timer;
+    // the timer callback releases timer when execution_engine_linux_set_timer arms the timer
+    bool release_timer_when_armed;
+    // the running timer callback releases timer when execution_engine_linux_wait_for_timer waits for it
+    bool release_timer_when_waiting_for_callbacks;
 } timer_released_by_callback;
 
-static void hook_execution_engine_linux_set_timer_callback_releases_timer(EXECUTION_ENGINE_LINUX_TIMER_HANDLE timer, uint32_t start_delay_ms, uint32_t timer_period_ms)
+static void hook_execution_engine_linux_set_timer(EXECUTION_ENGINE_LINUX_TIMER_HANDLE timer, uint32_t start_delay_ms, uint32_t timer_period_ms)
 {
     (void)timer;
     (void)start_delay_ms;
     (void)timer_period_ms;
-    // the armed timer fires and its callback releases the reference held by the test
-    THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_released_by_callback.timer, NULL);
+    if (timer_released_by_callback.release_timer_when_armed)
+    {
+        THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_released_by_callback.timer, NULL);
+    }
 }
 
-static void hook_execution_engine_linux_wait_for_timer_callback_releases_timer(EXECUTION_ENGINE_LINUX_TIMER_HANDLE timer, bool cancel_pending)
+static void hook_execution_engine_linux_wait_for_timer(EXECUTION_ENGINE_LINUX_TIMER_HANDLE timer, bool cancel_pending)
 {
     (void)timer;
     (void)cancel_pending;
-    // the running callback releases the reference held by the test
-    THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_released_by_callback.timer, NULL);
+    if (timer_released_by_callback.release_timer_when_waiting_for_callbacks)
+    {
+        THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_released_by_callback.timer, NULL);
+    }
 }
 
 static void get_wait_deadline(struct timespec* deadline)
@@ -408,6 +396,8 @@ TEST_SUITE_INITIALIZE(suite_init)
     REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_create_timer, hook_execution_engine_linux_create_timer);
     REGISTER_GLOBAL_MOCK_FAIL_RETURN(execution_engine_linux_create_timer, NULL);
     REGISTER_GLOBAL_MOCK_HOOK(InterlockedHL_WaitForValue, hook_InterlockedHL_WaitForValue);
+    REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_set_timer, hook_execution_engine_linux_set_timer);
+    REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_wait_for_timer, hook_execution_engine_linux_wait_for_timer);
 
     REGISTER_UMOCK_ALIAS_TYPE(EXECUTION_ENGINE_HANDLE, void*);
     REGISTER_UMOCK_ALIAS_TYPE(EXECUTION_ENGINE_LINUX_WORK_HANDLE, void*);
@@ -445,10 +435,8 @@ TEST_FUNCTION_INITIALIZE(method_init)
     outstanding_callback_count_when_dispose_starts_waiting = -1;
     outstanding_callback_count_when_dispose_stops_waiting = -1;
 
-    REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_set_timer, NULL);
-    REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_wait_for_timer, NULL);
-    REGISTER_GBALLOC_HL_GLOBAL_MOCK_HOOK();
-    freed_block_to_reuse = NULL;
+    timer_released_by_callback.release_timer_when_armed = false;
+    timer_released_by_callback.release_timer_when_waiting_for_callbacks = false;
 }
 
 TEST_FUNCTION_CLEANUP(method_cleanup)
@@ -1551,7 +1539,7 @@ TEST_FUNCTION(threadpool_timer_restart_disposes_the_timer_after_releasing_the_lo
     THANDLE(THREADPOOL) threadpool = test_create_threadpool();
     THANDLE(THREADPOOL_TIMER) timer = test_start_timer(threadpool, test_work_function_context);
     THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&timer_released_by_callback.timer, &timer);
-    REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_set_timer, hook_execution_engine_linux_set_timer_callback_releases_timer);
+    timer_released_by_callback.release_timer_when_armed = true;
 
     STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(captured_timer_lock));
@@ -1622,7 +1610,7 @@ TEST_FUNCTION(threadpool_timer_cancel_disposes_the_timer_after_releasing_the_loc
     THANDLE(THREADPOOL) threadpool = test_create_threadpool();
     THANDLE(THREADPOOL_TIMER) timer = test_start_timer(threadpool, test_work_function_context);
     THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&timer_released_by_callback.timer, &timer);
-    REGISTER_GLOBAL_MOCK_HOOK(execution_engine_linux_wait_for_timer, hook_execution_engine_linux_wait_for_timer_callback_releases_timer);
+    timer_released_by_callback.release_timer_when_waiting_for_callbacks = true;
 
     STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(execution_engine_linux_disassociate_current_thread_from_timer(test_timer));
@@ -1780,8 +1768,6 @@ TEST_FUNCTION(threadpool_timer_restart_of_a_new_timer_at_the_address_of_the_time
     THANDLE_INITIALIZE_MOVE(THREADPOOL)(&replace_context.threadpool, &threadpool);
     THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&replace_context.timer, &started_timer);
     THANDLE_INITIALIZE(THREADPOOL_TIMER)(&replace_context.new_timer, NULL);
-    REGISTER_GLOBAL_MOCK_HOOK(free, hook_free_keeping_the_block);
-    REGISTER_GLOBAL_MOCK_HOOK(malloc, hook_malloc_reusing_the_freed_block);
 
     STRICT_EXPECTED_CALL(interlocked_increment(captured_outstanding_callback_count));
     setup_threadpool_timer_dispose_expectations();
@@ -1801,9 +1787,10 @@ TEST_FUNCTION(threadpool_timer_restart_of_a_new_timer_at_the_address_of_the_time
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
     ASSERT_IS_NULL(replace_context.timer);
     ASSERT_IS_NOT_NULL(replace_context.new_timer);
+    // the test only checks the recorded timer callback if the new timer reused the block of the released one
+    ASSERT_ARE_EQUAL(void_ptr, replace_context.released_timer_address, (const void*)replace_context.new_timer);
 
     ///cleanup
-    REGISTER_GBALLOC_HL_GLOBAL_MOCK_HOOK();
     THANDLE_ASSIGN(THREADPOOL_TIMER)(&replace_context.new_timer, NULL);
     THANDLE_ASSIGN(THREADPOOL)(&replace_context.threadpool, NULL);
 }
