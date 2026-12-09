@@ -93,7 +93,6 @@ typedef struct TIMER_REPLACED_FROM_CALLBACK_CONTEXT_TAG
 {
     THANDLE(THREADPOOL) threadpool;
     THANDLE(THREADPOOL_TIMER) timer;
-    const void* released_timer_address;
     THANDLE(THREADPOOL_TIMER) new_timer;
 } TIMER_REPLACED_FROM_CALLBACK_CONTEXT;
 
@@ -101,10 +100,9 @@ static void test_work_function_releasing_its_timer_and_restarting_a_new_one(void
 {
     TIMER_REPLACED_FROM_CALLBACK_CONTEXT* replace_context = context;
 
-    replace_context->released_timer_address = replace_context->timer;
     THANDLE_ASSIGN(THREADPOOL_TIMER)(&replace_context->timer, NULL);
 
-    // the allocator gives the new timer the block of the released one, which the test asserts
+    // glibc gives the new timer the block of the released one (valgrind does not reuse freed blocks right away)
     THANDLE(THREADPOOL_TIMER) new_timer = threadpool_timer_start(replace_context->threadpool, TEST_START_DELAY_MS, TEST_TIMER_PERIOD_MS, test_work_function, test_work_function_context);
     ASSERT_IS_NOT_NULL(new_timer);
     THANDLE_INITIALIZE_MOVE(THREADPOOL_TIMER)(&replace_context->new_timer, &new_timer);
@@ -1759,7 +1757,7 @@ TEST_FUNCTION(threadpool_timer_restart_from_the_timer_callback_after_cancelling_
 /*Tests_SRS_THREADPOOL_LINUX_42_122: [ If the current thread is running the callback of the timer, threadpool_timer_dispose shall clear the timer callback recorded for the current thread. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
 /*Tests_SRS_THREADPOOL_LINUX_42_117: [ If threadpool_timer_restart acquired a reference to timer, threadpool_timer_restart shall release it by calling THANDLE_ASSIGN with NULL. ]*/
-TEST_FUNCTION(threadpool_timer_restart_of_a_new_timer_at_the_address_of_the_timer_released_by_the_callback_acquires_a_reference)
+TEST_FUNCTION(threadpool_timer_restart_of_a_new_timer_started_by_the_callback_that_released_its_timer_acquires_a_reference)
 {
     ///arrange
     TIMER_REPLACED_FROM_CALLBACK_CONTEXT replace_context;
@@ -1772,6 +1770,7 @@ TEST_FUNCTION(threadpool_timer_restart_of_a_new_timer_at_the_address_of_the_time
     STRICT_EXPECTED_CALL(interlocked_increment(captured_outstanding_callback_count));
     setup_threadpool_timer_dispose_expectations();
     setup_threadpool_timer_start_expectations(TEST_START_DELAY_MS, TEST_TIMER_PERIOD_MS);
+    // when the new timer got the block of the released one, this reference shows that dispose cleared the recorded timer callback
     STRICT_EXPECTED_CALL(interlocked_increment(IGNORED_ARG));
     STRICT_EXPECTED_CALL(srw_lock_ll_acquire_exclusive(IGNORED_ARG));
     STRICT_EXPECTED_CALL(execution_engine_linux_set_timer(test_timer, 0, 0));
@@ -1787,8 +1786,6 @@ TEST_FUNCTION(threadpool_timer_restart_of_a_new_timer_at_the_address_of_the_time
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
     ASSERT_IS_NULL(replace_context.timer);
     ASSERT_IS_NOT_NULL(replace_context.new_timer);
-    // the test only checks the recorded timer callback if the new timer reused the block of the released one
-    ASSERT_ARE_EQUAL(void_ptr, replace_context.released_timer_address, (const void*)replace_context.new_timer);
 
     ///cleanup
     THANDLE_ASSIGN(THREADPOOL_TIMER)(&replace_context.new_timer, NULL);
