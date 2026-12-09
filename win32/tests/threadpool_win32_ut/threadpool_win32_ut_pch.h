@@ -6,6 +6,7 @@
 #define THREADPOOL_WIN32_UT_PCH_H
 
 #include <stdlib.h>
+#include <stdbool.h>
 #include <inttypes.h>
 
 #include "windows.h"
@@ -35,6 +36,7 @@
 #include "c_pal/thandle.h"
 
 #include "real_gballoc_hl.h"
+#include "real_interlocked.h"
 #include "real_srw_lock_ll.h"
 
 #include "c_pal/string_utils.h"

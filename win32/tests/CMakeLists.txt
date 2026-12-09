@@ -48,6 +48,7 @@ if(${run_int_tests})
     build_test_folder(process_watchdog_int)
     build_test_folder(robust_semaphore_win32_int)
     build_test_folder(robust_semaphore_win32_chaos_int)
+    build_test_folder(threadpool_win32_chaos_int)
 
     if((${GBALLOC_LL_TYPE} STREQUAL "MIMALLOC"))
         build_test_folder(gballoc_ll_mimalloc_int)

@@ -49,6 +49,9 @@ typedef struct THREADPOOL_TIMER_TAG
 
 THANDLE_TYPE_DEFINE(THREADPOOL_TIMER);
 
+// the timer whose callback runs on the current thread, NULL if none or if the thread was disassociated from it
+static __thread THREADPOOL_TIMER* timer_callback_on_current_thread = NULL;
+
 typedef struct SCHEDULED_WORK_CONTEXT_TAG
 {
     THREADPOOL* threadpool;
@@ -298,8 +301,14 @@ static void on_timer_callback(void* context)
     /* Codes_SRS_THREADPOOL_LINUX_42_112: [ on_timer_callback shall increment the count of outstanding callbacks of the threadpool by calling interlocked_increment. ]*/
     (void)interlocked_increment(&threadpool->outstanding_callback_count);
 
+    /* Codes_SRS_THREADPOOL_LINUX_42_120: [ Before calling work_function, on_timer_callback shall record the timer as the timer callback running on the current thread. ]*/
+    timer_callback_on_current_thread = timer;
+
     /* Codes_SRS_THREADPOOL_LINUX_42_042: [ on_timer_callback shall call the work_function of the timer with its work_function_context. ]*/
     timer->work_function(timer->work_function_context);
+
+    /* Codes_SRS_THREADPOOL_LINUX_42_121: [ After work_function returns, on_timer_callback shall clear the timer callback recorded for the current thread. ]*/
+    timer_callback_on_current_thread = NULL;
 
     /* Codes_SRS_THREADPOOL_LINUX_42_113: [ After work_function returns, on_timer_callback shall decrement the count of outstanding callbacks of the threadpool by calling interlocked_decrement, without accessing the timer, which work_function can release. ]*/
     if (interlocked_decrement(&threadpool->outstanding_callback_count) != 0)
@@ -317,6 +326,16 @@ static void threadpool_timer_dispose(THREADPOOL_TIMER* timer)
 {
     /* Codes_SRS_THREADPOOL_LINUX_42_114: [ threadpool_timer_dispose shall call execution_engine_linux_disassociate_current_thread_from_timer, so that it does not wait for the timer callback running on the current thread. ]*/
     execution_engine_linux_disassociate_current_thread_from_timer(timer->timer);
+
+    if (timer_callback_on_current_thread == timer)
+    {
+        /* Codes_SRS_THREADPOOL_LINUX_42_122: [ If the current thread is running the callback of the timer, threadpool_timer_dispose shall clear the timer callback recorded for the current thread. ]*/
+        timer_callback_on_current_thread = NULL;
+    }
+    else
+    {
+        // nothing to do, the current thread does not run the callback of the timer
+    }
 
     /* Codes_SRS_THREADPOOL_LINUX_42_053: [ threadpool_timer_dispose shall disarm the timer by calling execution_engine_linux_cancel_timer. ]*/
     execution_engine_linux_cancel_timer(timer->timer);
@@ -413,6 +432,20 @@ int threadpool_timer_restart(THANDLE(THREADPOOL_TIMER) timer, uint32_t start_del
     {
         THREADPOOL_TIMER* timer_content = THANDLE_GET_T(THREADPOOL_TIMER)(timer);
 
+        THANDLE(THREADPOOL_TIMER) timer_reference = NULL;
+        if (timer_callback_on_current_thread != timer_content)
+        {
+            // Once the timer is armed, a callback can release every other reference: hold one until the lock is released
+            /* Codes_SRS_THREADPOOL_LINUX_42_116: [ If the current thread is not running the callback of timer, threadpool_timer_restart shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+            THANDLE_INITIALIZE(THREADPOOL_TIMER)(&timer_reference, timer);
+        }
+        else
+        {
+            // On the timer's own callback, another thread may have released the last reference and be waiting in
+            // dispose for this callback to return, so taking a reference would revive the timer. None is needed,
+            // because the timer cannot be freed before this callback returns.
+        }
+
         /* Codes_SRS_THREADPOOL_LINUX_42_044: [ threadpool_timer_restart shall acquire the timer lock exclusively by calling srw_lock_ll_acquire_exclusive. ]*/
         srw_lock_ll_acquire_exclusive(&timer_content->timer_lock);
 
@@ -421,6 +454,12 @@ int threadpool_timer_restart(THANDLE(THREADPOOL_TIMER) timer, uint32_t start_del
 
         /* Codes_SRS_THREADPOOL_LINUX_42_046: [ threadpool_timer_restart shall release the timer lock by calling srw_lock_ll_release_exclusive. ]*/
         srw_lock_ll_release_exclusive(&timer_content->timer_lock);
+
+        if (timer_reference != NULL)
+        {
+            /* Codes_SRS_THREADPOOL_LINUX_42_117: [ If threadpool_timer_restart acquired a reference to timer, threadpool_timer_restart shall release it by calling THANDLE_ASSIGN with NULL. ]*/
+            THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_reference, NULL);
+        }
 
         /* Codes_SRS_THREADPOOL_LINUX_42_047: [ threadpool_timer_restart shall succeed and return 0. ]*/
         result = 0;
@@ -440,6 +479,21 @@ void threadpool_timer_cancel(THANDLE(THREADPOOL_TIMER) timer)
     {
         THREADPOOL_TIMER* timer_content = THANDLE_GET_T(THREADPOOL_TIMER)(timer);
 
+        THANDLE(THREADPOOL_TIMER) timer_reference = NULL;
+        if (timer_callback_on_current_thread != timer_content)
+        {
+            // The callback being waited for can release every other reference: hold one until the lock is released
+            /* Codes_SRS_THREADPOOL_LINUX_42_118: [ If the current thread is not running the callback of timer, threadpool_timer_cancel shall acquire a reference to timer by calling THANDLE_INITIALIZE. ]*/
+            THANDLE_INITIALIZE(THREADPOOL_TIMER)(&timer_reference, timer);
+        }
+        else
+        {
+            // On the timer's own callback, another thread may have released the last reference and be waiting in
+            // dispose for this callback to return, so taking a reference would revive the timer.
+            /* Codes_SRS_THREADPOOL_LINUX_42_123: [ If the current thread is running the callback of timer, threadpool_timer_cancel shall clear the timer callback recorded for the current thread. ]*/
+            timer_callback_on_current_thread = NULL;
+        }
+
         /* Codes_SRS_THREADPOOL_LINUX_42_115: [ Before acquiring the timer lock, threadpool_timer_cancel shall call execution_engine_linux_disassociate_current_thread_from_timer, so that it does not wait for the timer callback running on the current thread. ]*/
         // Before taking the lock: a cancel on another thread can hold it while waiting for this callback
         execution_engine_linux_disassociate_current_thread_from_timer(timer_content->timer);
@@ -455,5 +509,11 @@ void threadpool_timer_cancel(THANDLE(THREADPOOL_TIMER) timer)
 
         /* Codes_SRS_THREADPOOL_LINUX_42_052: [ threadpool_timer_cancel shall release the timer lock by calling srw_lock_ll_release_exclusive. ]*/
         srw_lock_ll_release_exclusive(&timer_content->timer_lock);
+
+        if (timer_reference != NULL)
+        {
+            /* Codes_SRS_THREADPOOL_LINUX_42_119: [ If threadpool_timer_cancel acquired a reference to timer, threadpool_timer_cancel shall release it by calling THANDLE_ASSIGN with NULL. ]*/
+            THANDLE_ASSIGN(THREADPOOL_TIMER)(&timer_reference, NULL);
+        }
     }
 }
