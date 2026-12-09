@@ -18,7 +18,7 @@
 
 #include "threadpool_timer_race_int_hooks.h"
 
-/* These tests run the threadpool of the platform with real timers, but with the timer functions it calls wrapped (see
+/* These tests run the threadpool of the platform with real timers, but wrapping the timer functions it calls (see
 threadpool_timer_race_int_win32.c and threadpool_timer_race_int_linux.c). The hooks below make a timer callback run
 at the point of a race:
 - after threadpool_timer_restart armed the timer and before it releases the timer lock,
