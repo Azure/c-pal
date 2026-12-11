@@ -55,7 +55,9 @@ MOCKABLE_FUNCTION(, int, gballoc_ll_init, void*, params);
 MOCKABLE_FUNCTION(, void, gballoc_ll_deinit);
 ```
 
-`gballoc_ll_deinit` returns.
+`gballoc_ll_deinit` stops the decay timer thread, if it is running, and returns.
+
+**SRS_GBALLOC_LL_JEMALLOC_22_004: [** If the decay timer thread is running, `gballoc_ll_deinit` shall stop it. **]**
 
 **SRS_GBALLOC_LL_JEMALLOC_01_002: [** `gballoc_ll_deinit` shall return. **]**
 
@@ -208,6 +210,8 @@ MOCKABLE_FUNCTION(, int, gballoc_ll_set_option, const char*, option_name, void*,
 
 `gballoc_ll_set_option` sets the option `option_name` to `option_value`.
 
+Calls that set `decay_timer_period` and calls to `gballoc_ll_deinit` can run at the same time; they stop and start the decay timer thread one at a time.
+
 **SRS_GBALLOC_LL_JEMALLOC_28_001: [** If `option_name` is `NULL`, `gballoc_ll_set_option` shall fail and return a non-zero value. **]**
 
 **SRS_GBALLOC_LL_JEMALLOC_28_002: [** If `option_value` is `NULL`, `gballoc_ll_set_option` shall fail and return a non-zero value. **]**
@@ -226,8 +230,46 @@ MOCKABLE_FUNCTION(, int, gballoc_ll_set_option, const char*, option_name, void*,
 
     - **SRS_GBALLOC_LL_JEMALLOC_28_020: [** If `je_mallctl` returns `EFAULT`, `gballoc_ll_set_option` shall continue without failing as this error is expected when the arena doesn't exist. **]**
 
+`decay_timer_period` sets the period, in milliseconds, of a thread that runs decay on all arenas; 0 stops the thread. jemalloc runs decay on an arena only while that arena allocates or frees memory, and the jemalloc background thread that runs decay on a timer is available only on pthread platforms. This thread does that job on Windows. Decay keeps using the `dirty_decay` and `muzzy_decay` times.
+
+**SRS_GBALLOC_LL_JEMALLOC_22_005: [** If `option_name` has value as `decay_timer_period`: **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_006: [** `gballoc_ll_set_option` shall fetch the `period_ms` value by casting `option_value` to `uint32_t`. **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_007: [** If `period_ms` is `UINT32_MAX`, `gballoc_ll_set_option` shall fail and return a non-zero value. **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_008: [** If the decay timer thread is running, `gballoc_ll_set_option` shall stop it. **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_009: [** If `period_ms` is 0, `gballoc_ll_set_option` shall return 0. **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_010: [** Otherwise, `gballoc_ll_set_option` shall start a decay timer thread by calling `ThreadAPI_Create` with `decay_timer_thread_func`. **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_011: [** If `ThreadAPI_Create` fails, `gballoc_ll_set_option` shall fail and return a non-zero value. **]**
+
 **SRS_GBALLOC_LL_JEMALLOC_28_017: [** Otherwise `gballoc_ll_set_option` shall fail and return a non-zero value. **]**
 
 **SRS_GBALLOC_LL_JEMALLOC_28_019: [** If `decay_milliseconds` is less than -1, `gballoc_ll_set_option` shall fail and return a non-zero value. **]**
 
 **SRS_GBALLOC_LL_JEMALLOC_28_018: [** If there are any errors, `gballoc_ll_set_option` shall fail and return a non-zero value. **]**
+
+### decay_timer_thread_func
+
+```c
+static int decay_timer_thread_func(void* arg)
+```
+
+`decay_timer_thread_func` is the decay timer thread. Once per period it runs decay on all arenas.
+
+**SRS_GBALLOC_LL_JEMALLOC_22_012: [** `decay_timer_thread_func` shall loop until the stop flag is set: **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_013: [** `decay_timer_thread_func` shall wait for the period to elapse or for the stop flag to change by calling `wait_on_address`. **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_014: [** If `wait_on_address` returns `WAIT_ON_ADDRESS_TIMEOUT`, `decay_timer_thread_func` shall run decay on all arenas by calling `je_mallctl` with `arena.<MALLCTL_ARENAS_ALL>.decay` as the command. **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_015: [** If `je_mallctl` fails, `decay_timer_thread_func` shall log an error and continue. **]**
+
+- **SRS_GBALLOC_LL_JEMALLOC_22_016: [** If `wait_on_address` returns `WAIT_ON_ADDRESS_ERROR`, `decay_timer_thread_func` shall log an error and return. **]**
+
+**SRS_GBALLOC_LL_JEMALLOC_22_017: [** To stop the decay timer thread, the stop flag shall be set by calling `interlocked_exchange`, the thread shall be woken by calling `wake_by_address_single` and joined by calling `ThreadAPI_Join`. **]**
+
+**SRS_GBALLOC_LL_JEMALLOC_22_018: [** The decay timer thread shall be stopped and started while holding an exclusive lock acquired by calling `AcquireSRWLockExclusive` and released by calling `ReleaseSRWLockExclusive`. **]**
