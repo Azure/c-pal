@@ -30,11 +30,11 @@ So a `robust_semaphore` named `name` with `max_count` units is made of `max_coun
 
 ### States of an acquisition
 
-| State | Entered when | Worker thread | Leaves when |
-|---|---|---|---|
-| IDLE | create, or the previous acquisition ended | takes the next acquisition if one was started, otherwise exits (there is no worker thread while the object is idle) | `robust_semaphore_acquire_async` (to WAITING, starting a worker thread if none is running) |
-| WAITING | the worker thread picks up the acquisition | waits for the cancel event or any of the mutexes, up to `timeout_ms` | a unit is acquired (to HOLDING, `on_acquire_complete` called with `ROBUST_SEMAPHORE_ACQUIRE_OK`), or cancel/release/destroy, timeout or error (to IDLE, `on_acquire_complete` called with the result) |
-| HOLDING | a mutex was acquired | calls `on_acquire_complete`, then waits for the release event, up to what is left of `max_hold_ms` | release/destroy, or `max_hold_ms` expired (the mutex is released early): the worker thread releases the mutex (to IDLE) |
+| State   | Entered when                               | Worker thread                                                                                                       | Leaves when                                                                                                                                                                                           |
+|---------|--------------------------------------------|---------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| IDLE    | create, or the previous acquisition ended  | takes the next acquisition if one was started, otherwise exits (there is no worker thread while the object is idle) | `robust_semaphore_acquire_async` (to WAITING, starting a worker thread if none is running)                                                                                                            |
+| WAITING | the worker thread picks up the acquisition | waits for the cancel event or any of the mutexes, up to `timeout_ms`                                                | a unit is acquired (to HOLDING, `on_acquire_complete` called with `ROBUST_SEMAPHORE_ACQUIRE_OK`), or cancel/release/destroy, timeout or error (to IDLE, `on_acquire_complete` called with the result) |
+| HOLDING | a mutex was acquired                       | calls `on_acquire_complete`, then waits for the release event, up to what is left of `max_hold_ms`                  | release/destroy, or `max_hold_ms` expired (the mutex is released early): the worker thread releases the mutex (to IDLE)                                                                               |
 
 `on_acquire_complete` is always called on the worker thread, never on the thread calling `robust_semaphore_acquire_async`. Because the worker thread may acquire a free unit right away, it can run before `robust_semaphore_acquire_async` returns, so the caller must have everything the callback uses in place before calling `robust_semaphore_acquire_async`. If `robust_semaphore_acquire_async` fails, the callback is not called.
 
