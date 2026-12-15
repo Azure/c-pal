@@ -6,18 +6,18 @@ socket_transport is the module that abstracts the socket transport.
 
 The `SOCKET_TYPE` determines which API are applicable for this instance of socket_transport.  The following chart shows which API's are allowed under which type:
 
-| API                                    | Allowable Socket Type
-|----------------------------------------|----------------------
-| socket_transport_create_client         | SOCKET_CLIENT
-| socket_transport_create_server         | SOCKET_BINDING
-| socket_transport_destroy               | BOTH
-| socket_transport_connect               | SOCKET_CLIENT
-| socket_transport_listen                | SOCKET_BINDING
-| socket_transport_disconnect            | BOTH
-| socket_transport_accept                | SOCKET_BINDING
-| socket_transport_send                  | BOTH
-| socket_transport_receive               | BOTH
-| socket_transport_get_underlying_socket | BOTH
+| API                                    | Allowable Socket Type |
+|----------------------------------------|-----------------------|
+| socket_transport_create_client         | SOCKET_CLIENT         |
+| socket_transport_create_server         | SOCKET_BINDING        |
+| socket_transport_destroy               | BOTH                  |
+| socket_transport_connect               | SOCKET_CLIENT         |
+| socket_transport_listen                | SOCKET_BINDING        |
+| socket_transport_disconnect            | BOTH                  |
+| socket_transport_accept                | SOCKET_BINDING        |
+| socket_transport_send                  | BOTH                  |
+| socket_transport_receive               | BOTH                  |
+| socket_transport_get_underlying_socket | BOTH                  |
 
 ## Exposed API
 
