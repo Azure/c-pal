@@ -6,10 +6,15 @@
 #include <inttypes.h>
 #include <stdio.h>  // for snprintf
 
+#include "windows.h"
+
 #include "macro_utils/macro_utils.h" // for MU_FAILURE
 
 #include "c_logging/logger.h"
 #include "c_pal/arithmetic.h"
+#include "c_pal/interlocked.h"
+#include "c_pal/sync.h"
+#include "c_pal/threadapi.h"
 #include "c_pal/gballoc_ll.h"
 
 #pragma warning(push)
@@ -22,6 +27,118 @@ MU_STATIC_ASSERT(sizeof(int64_t) == sizeof(size_t));
 
 // We use uint32_t for number of arenas, so we need to make sure it's the same size as unsigned due to internal jemalloc code using unsigned
 MU_STATIC_ASSERT(sizeof(uint32_t) == sizeof(unsigned));
+
+#define DECAY_ALL_ARENAS_COMMAND "arena." MU_TOSTRING(MALLCTL_ARENAS_ALL) ".decay"
+
+typedef struct DECAY_TIMER_TAG
+{
+    THREAD_HANDLE thread;
+    volatile_atomic int32_t stop;
+    uint32_t period_ms;
+} DECAY_TIMER;
+
+static DECAY_TIMER g_decay_timer = { NULL, 0, 0 };
+
+// serializes stopping and starting the decay timer thread; SRWLOCK_INIT needs no allocation or init call
+static SRWLOCK g_decay_timer_lock = SRWLOCK_INIT;
+
+static int decay_timer_thread_func(void* arg)
+{
+    DECAY_TIMER* decay_timer = arg;
+
+    /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_012: [ decay_timer_thread_func shall loop until the stop flag is set: ]*/
+    while (interlocked_add(&decay_timer->stop, 0) == 0)
+    {
+        /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_013: [ decay_timer_thread_func shall wait for the period to elapse or for the stop flag to change by calling wait_on_address. ]*/
+        WAIT_ON_ADDRESS_RESULT wait_result = wait_on_address(&decay_timer->stop, 0, decay_timer->period_ms);
+        if (wait_result == WAIT_ON_ADDRESS_TIMEOUT)
+        {
+            /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_014: [ If wait_on_address returns WAIT_ON_ADDRESS_TIMEOUT, decay_timer_thread_func shall run decay on all arenas by calling je_mallctl with arena.<MALLCTL_ARENAS_ALL>.decay as the command. ]*/
+            if (je_mallctl(DECAY_ALL_ARENAS_COMMAND, NULL, NULL, NULL, 0) != 0)
+            {
+                /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_015: [ If je_mallctl fails, decay_timer_thread_func shall log an error and continue. ]*/
+                LogError("je_mallctl(%s, NULL, NULL, NULL, 0) failed", DECAY_ALL_ARENAS_COMMAND);
+            }
+        }
+        else if (wait_result == WAIT_ON_ADDRESS_ERROR)
+        {
+            /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_016: [ If wait_on_address returns WAIT_ON_ADDRESS_ERROR, decay_timer_thread_func shall log an error and return. ]*/
+            LogError("wait_on_address(&decay_timer->stop=%p, 0, period_ms=%" PRIu32 ") failed, decay timer stops", &decay_timer->stop, decay_timer->period_ms);
+            break;
+        }
+        else
+        {
+            /* woken up, check the stop flag again */
+        }
+    }
+
+    return 0;
+}
+
+static void decay_timer_stop(void)
+{
+    if (g_decay_timer.thread != NULL)
+    {
+        /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_017: [ To stop the decay timer thread, the stop flag shall be set by calling interlocked_exchange, the thread shall be woken by calling wake_by_address_single and joined by calling ThreadAPI_Join. ]*/
+        (void)interlocked_exchange(&g_decay_timer.stop, 1);
+        wake_by_address_single(&g_decay_timer.stop);
+        if (ThreadAPI_Join(g_decay_timer.thread, NULL) != THREADAPI_OK)
+        {
+            LogError("ThreadAPI_Join(g_decay_timer.thread=%p, NULL) failed", g_decay_timer.thread);
+        }
+        g_decay_timer.thread = NULL;
+        LogInfo("jemalloc decay timer stopped, period was %" PRIu32 " ms", g_decay_timer.period_ms);
+    }
+}
+
+static int gballoc_ll_set_decay_timer_period(uint32_t period_ms)
+{
+    int result;
+
+    if (period_ms == UINT32_MAX)
+    {
+        /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_007: [ If period_ms is UINT32_MAX, gballoc_ll_set_option shall fail and return a non-zero value. ]*/
+        LogError("Invalid period_ms=%" PRIu32 "", period_ms);
+        result = MU_FAILURE;
+    }
+    else
+    {
+        /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_018: [ The decay timer thread shall be stopped and started while holding an exclusive lock acquired by calling AcquireSRWLockExclusive and released by calling ReleaseSRWLockExclusive. ]*/
+        AcquireSRWLockExclusive(&g_decay_timer_lock);
+
+        /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_008: [ If the decay timer thread is running, gballoc_ll_set_option shall stop it. ]*/
+        decay_timer_stop();
+
+        if (period_ms == 0)
+        {
+            /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_009: [ If period_ms is 0, gballoc_ll_set_option shall return 0. ]*/
+            result = 0;
+        }
+        else
+        {
+            g_decay_timer.period_ms = period_ms;
+            (void)interlocked_exchange(&g_decay_timer.stop, 0);
+
+            /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_010: [ Otherwise, gballoc_ll_set_option shall start a decay timer thread by calling ThreadAPI_Create with decay_timer_thread_func. ]*/
+            if (ThreadAPI_Create(&g_decay_timer.thread, decay_timer_thread_func, &g_decay_timer) != THREADAPI_OK)
+            {
+                /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_011: [ If ThreadAPI_Create fails, gballoc_ll_set_option shall fail and return a non-zero value. ]*/
+                LogError("ThreadAPI_Create(&g_decay_timer.thread=%p, decay_timer_thread_func=%p, &g_decay_timer=%p) failed", &g_decay_timer.thread, decay_timer_thread_func, &g_decay_timer);
+                g_decay_timer.thread = NULL;
+                result = MU_FAILURE;
+            }
+            else
+            {
+                LogInfo("jemalloc decay timer started, period %" PRIu32 " ms", period_ms);
+                result = 0;
+            }
+        }
+
+        ReleaseSRWLockExclusive(&g_decay_timer_lock);
+    }
+
+    return result;
+}
 
 int gballoc_ll_init(void* params)
 {
@@ -47,6 +164,11 @@ int gballoc_ll_init(void* params)
 
 void gballoc_ll_deinit(void)
 {
+    /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_018: [ The decay timer thread shall be stopped and started while holding an exclusive lock acquired by calling AcquireSRWLockExclusive and released by calling ReleaseSRWLockExclusive. ]*/
+    AcquireSRWLockExclusive(&g_decay_timer_lock);
+    /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_004: [ If the decay timer thread is running, gballoc_ll_deinit shall stop it. ]*/
+    decay_timer_stop();
+    ReleaseSRWLockExclusive(&g_decay_timer_lock);
     /*Codes_SRS_GBALLOC_LL_JEMALLOC_01_002: [ gballoc_ll_deinit shall return. ]*/
 }
 
@@ -428,6 +550,13 @@ int gballoc_ll_set_option(const char* option_name, void* option_value)
             /*Codes_SRS_GBALLOC_LL_JEMALLOC_28_004: [ gballoc_ll_set_option shall fetch the decay_milliseconds value by casting option_value to int64_t. ]*/
             int64_t decay_milliseconds = *(int64_t*)option_value;
             result = gballoc_ll_set_decay(decay_milliseconds, false);
+        }
+        else if (strcmp(option_name, "decay_timer_period") == 0)
+        {
+            /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_005: [ If option_name has value as decay_timer_period: ]*/
+            /*Codes_SRS_GBALLOC_LL_JEMALLOC_22_006: [ gballoc_ll_set_option shall fetch the period_ms value by casting option_value to uint32_t. ]*/
+            uint32_t period_ms = *(uint32_t*)option_value;
+            result = gballoc_ll_set_decay_timer_period(period_ms);
         }
         else
         {
