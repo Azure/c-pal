@@ -15,6 +15,7 @@
         timer_create_new, \
         timer_start, \
         timer_get_elapsed, \
+        timer_get_elapsed_ms_no_log, \
         timer_global_get_elapsed_ms, \
         timer_destroy \
 )
@@ -31,6 +32,8 @@ int real_timer_start(TIMER_HANDLE handle);
 double real_timer_get_elapsed(TIMER_HANDLE handle);
 
 double real_timer_get_elapsed_ms(TIMER_HANDLE handle);
+
+double real_timer_get_elapsed_ms_no_log(TIMER_HANDLE handle);
 
 void real_global_timer_state_reset(void);
 

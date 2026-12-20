@@ -17,6 +17,7 @@ MOCKABLE_FUNCTION(, TIMER_HANDLE, timer_create_new);
 MOCKABLE_FUNCTION(, int, timer_start, TIMER_HANDLE, handle);
 MOCKABLE_FUNCTION(, double, timer_get_elapsed, TIMER_HANDLE, timer);
 MOCKABLE_FUNCTION(, double, timer_get_elapsed_ms, TIMER_HANDLE, timer);
+MOCKABLE_FUNCTION(, double, timer_get_elapsed_ms_no_log, TIMER_HANDLE, timer);
 MOCKABLE_FUNCTION(, void, timer_destroy, TIMER_HANDLE, timer);
 MOCKABLE_FUNCTION(, void, global_timer_state_reset);
 MOCKABLE_FUNCTION(, double, timer_global_get_elapsed_s);

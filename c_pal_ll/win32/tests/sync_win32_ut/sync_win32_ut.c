@@ -175,6 +175,26 @@ TEST_FUNCTION(wait_on_address_64_calls_WaitOnAddress_unsuccessfully)
     ASSERT_ARE_EQUAL(WAIT_ON_ADDRESS_RESULT, WAIT_ON_ADDRESS_TIMEOUT, return_val, "wait_on_address_64 should have returned timeout");
 }
 
+/*Tests_SRS_SYNC_88_001: [ wait_on_address_no_log shall wait while *address equals compare_value, with UINT32_MAX indicating an indefinite wait. ]*/
+/*Tests_SRS_SYNC_88_002: [ wait_on_address_no_log shall return WAIT_ON_ADDRESS_OK on a wakeup, value mismatch, or interrupted wait, WAIT_ON_ADDRESS_TIMEOUT on timeout, and WAIT_ON_ADDRESS_ERROR on any other wait error, without logging or allocating. ]*/
+TEST_FUNCTION(wait_on_address_no_log_passes_INFINITE_and_returns_unexpected_failure)
+{
+    // arrange
+    volatile int32_t value = 1;
+    int32_t compare_value = 1;
+    STRICT_EXPECTED_CALL(mock_WaitOnAddress((volatile VOID*)&value, IGNORED_ARG, (SIZE_T)sizeof(value), INFINITE))
+        .ValidateArgumentBuffer(2, &compare_value, sizeof(compare_value))
+        .SetReturn(FALSE);
+    STRICT_EXPECTED_CALL(mock_GetLastError()).SetReturn(ERROR_INVALID_PARAMETER);
+
+    // act
+    WAIT_ON_ADDRESS_RESULT result = wait_on_address_no_log(&value, compare_value, UINT32_MAX);
+
+    // assert
+    ASSERT_ARE_EQUAL(WAIT_ON_ADDRESS_RESULT, WAIT_ON_ADDRESS_ERROR, result);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
 /* Tests_SRS_SYNC_WIN32_43_003: [ wake_by_address_all shall call WakeByAddressAll to notify all listeners waiting on the 32-bit address. ] */
 TEST_FUNCTION(wake_by_address_all_calls_WakeByAddressAll)
 {

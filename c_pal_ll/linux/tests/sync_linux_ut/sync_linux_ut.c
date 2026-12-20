@@ -228,6 +228,43 @@ TEST_FUNCTION(when_syscall_fails_and_errno_is_ETIME_wait_on_address_64_fails)
     ASSERT_ARE_EQUAL(WAIT_ON_ADDRESS_RESULT, WAIT_ON_ADDRESS_TIMEOUT, return_val, "wait_on_address_64 should have returned timeout");
 }
 
+/*Tests_SRS_SYNC_88_001: [ wait_on_address_no_log shall wait while *address equals compare_value, with UINT32_MAX indicating an indefinite wait. ]*/
+/*Tests_SRS_SYNC_88_002: [ wait_on_address_no_log shall return WAIT_ON_ADDRESS_OK on a wakeup, value mismatch, or interrupted wait, WAIT_ON_ADDRESS_TIMEOUT on timeout, and WAIT_ON_ADDRESS_ERROR on any other wait error, without logging or allocating. ]*/
+TEST_FUNCTION(wait_on_address_no_log_allows_recheck_after_indefinite_wait_is_interrupted)
+{
+    // arrange
+    volatile_atomic int32_t value;
+    (void)atomic_exchange(&value, 1);
+    mock_errno = EINTR;
+    STRICT_EXPECTED_CALL(mock_syscall(SYS_futex, (int*)&value, FUTEX_WAIT_PRIVATE, 1, NULL, NULL, 0))
+        .SetReturn(-1);
+
+    // act
+    WAIT_ON_ADDRESS_RESULT result = wait_on_address_no_log(&value, 1, UINT32_MAX);
+
+    // assert
+    ASSERT_ARE_EQUAL(WAIT_ON_ADDRESS_RESULT, WAIT_ON_ADDRESS_OK, result);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
+/*Tests_SRS_SYNC_88_002: [ wait_on_address_no_log shall return WAIT_ON_ADDRESS_OK on a wakeup, value mismatch, or interrupted wait, WAIT_ON_ADDRESS_TIMEOUT on timeout, and WAIT_ON_ADDRESS_ERROR on any other wait error, without logging or allocating. ]*/
+TEST_FUNCTION(wait_on_address_no_log_returns_unexpected_futex_failure)
+{
+    // arrange
+    volatile_atomic int32_t value;
+    (void)atomic_exchange(&value, 1);
+    mock_errno = EINVAL;
+    STRICT_EXPECTED_CALL(mock_syscall(SYS_futex, (int*)&value, FUTEX_WAIT_PRIVATE, 1, IGNORED_ARG, NULL, 0))
+        .SetReturn(-1);
+
+    // act
+    WAIT_ON_ADDRESS_RESULT result = wait_on_address_no_log(&value, 1, 100);
+
+    // assert
+    ASSERT_ARE_EQUAL(WAIT_ON_ADDRESS_RESULT, WAIT_ON_ADDRESS_ERROR, result);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+}
+
 /* Tests_SRS_SYNC_LINUX_43_005: [ wake_by_address_all shall call syscall to wake all listeners listening on address. ] */
 TEST_FUNCTION(wake_by_address_all_calls_sycall)
 {

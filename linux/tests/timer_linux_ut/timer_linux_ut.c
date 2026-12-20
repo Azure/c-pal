@@ -420,6 +420,52 @@ TEST_FUNCTION(when_clock_gettime_fails_timer_get_elapsed_ms_also_fails)
     timer_destroy(timer);
 }
 
+/* timer_get_elapsed_ms_no_log */
+
+/*Tests_SRS_TIMER_88_001: [ timer_get_elapsed_ms_no_log shall return the elapsed monotonic time in milliseconds since the timer was started, without logging or allocating. ]*/
+TEST_FUNCTION(timer_get_elapsed_ms_no_log_reads_the_existing_timer)
+{
+    // arrange
+    setup_timer_create_expectations();
+    TIMER_HANDLE timer = timer_create_new();
+    ASSERT_IS_NOT_NULL(timer);
+    umock_c_reset_all_calls();
+    struct timespec stop_time = { 2, 500000000 };
+    STRICT_EXPECTED_CALL(mocked_clock_gettime(CLOCK_MONOTONIC, IGNORED_ARG))
+        .CopyOutArgumentBuffer_tp(&stop_time, sizeof(stop_time));
+
+    // act
+    double elapsed_ms = timer_get_elapsed_ms_no_log(timer);
+
+    // assert
+    ASSERT_ARE_EQUAL(double, 2500.0, elapsed_ms);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    // cleanup
+    timer_destroy(timer);
+}
+
+/*Tests_SRS_TIMER_88_002: [ If timer is NULL or the monotonic clock cannot be read, timer_get_elapsed_ms_no_log shall return -1 without logging. ]*/
+TEST_FUNCTION(timer_get_elapsed_ms_no_log_returns_failure_when_clock_read_fails)
+{
+    // arrange
+    setup_timer_create_expectations();
+    TIMER_HANDLE timer = timer_create_new();
+    ASSERT_IS_NOT_NULL(timer);
+    umock_c_reset_all_calls();
+    STRICT_EXPECTED_CALL(mocked_clock_gettime(CLOCK_MONOTONIC, IGNORED_ARG)).SetReturn(-1);
+
+    // act
+    double elapsed_ms = timer_get_elapsed_ms_no_log(timer);
+
+    // assert
+    ASSERT_ARE_EQUAL(double, -1.0, elapsed_ms);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    // cleanup
+    timer_destroy(timer);
+}
+
 /* timer_global_get_elapsed_s */
 
 /* Tests_SRS_TIMER_LINUX_27_001: [ timer_global_get_elapsed_s shall call clock_gettime with CLOCK_MONOTONIC to obtain the current timer value. ]*/

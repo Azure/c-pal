@@ -7,9 +7,9 @@
 #include "umock_c/umock_c_ENABLE_MOCKS.h" // ============================== ENABLE_MOCKS
 #undef ENABLE_MOCKS_DECL
 #include "umock_c/umock_c_prod.h"
-    MOCKABLE_FUNCTION(, BOOLEAN, mocked_QueryPerformanceCounter, LARGE_INTEGER*, lpPerformanceCount)
+    MOCKABLE_FUNCTION(, BOOL, mocked_QueryPerformanceCounter, LARGE_INTEGER*, lpPerformanceCount)
 
-    MOCKABLE_FUNCTION(, BOOLEAN, mocked_QueryPerformanceFrequency, LARGE_INTEGER*, lpFrequency)
+    MOCKABLE_FUNCTION(, BOOL, mocked_QueryPerformanceFrequency, LARGE_INTEGER*, lpFrequency)
 #include "umock_c/umock_c_DISABLE_MOCKS.h" // ============================== DISABLE_MOCKS
 
 MU_DEFINE_ENUM_STRINGS(UMOCK_C_ERROR_CODE, UMOCK_C_ERROR_CODE_VALUES)
@@ -39,6 +39,7 @@ TEST_SUITE_INITIALIZE(suite_init)
     result = umocktypes_bool_register_types();
     ASSERT_ARE_EQUAL(int, 0, result, "umocktypes_bool_register_types failed");
 
+    REGISTER_UMOCK_ALIAS_TYPE(BOOL, int);
     REGISTER_GBALLOC_HL_GLOBAL_MOCK_HOOK();
 }
 
@@ -169,7 +170,8 @@ TEST_FUNCTION(timer_get_elapsed_success)
     TIMER_HANDLE timer = timer_create_new();
     umock_c_reset_all_calls();
     STRICT_EXPECTED_CALL(mocked_QueryPerformanceCounter(IGNORED_ARG))
-        .CopyOutArgumentBuffer_lpPerformanceCount(&stop_time, sizeof(stop_time));
+        .CopyOutArgumentBuffer_lpPerformanceCount(&stop_time, sizeof(stop_time))
+        .SetReturn(TRUE);
 
     //act
     double elapsed_time = timer_get_elapsed(timer);
@@ -205,7 +207,8 @@ TEST_FUNCTION(timer_get_elapsed_ms_success)
     TIMER_HANDLE timer = timer_create_new();
     umock_c_reset_all_calls();
     STRICT_EXPECTED_CALL(mocked_QueryPerformanceCounter(IGNORED_ARG))
-        .CopyOutArgumentBuffer_lpPerformanceCount(&stop_time, sizeof(stop_time));
+        .CopyOutArgumentBuffer_lpPerformanceCount(&stop_time, sizeof(stop_time))
+        .SetReturn(TRUE);
 
     //act
     double elapsed_time_ms = timer_get_elapsed_ms(timer);
@@ -214,6 +217,54 @@ TEST_FUNCTION(timer_get_elapsed_ms_success)
     ASSERT_ARE_EQUAL(double, 9900, elapsed_time_ms);
 
     //cleanup
+    timer_destroy(timer);
+}
+
+/* timer_get_elapsed_ms_no_log */
+
+/*Tests_SRS_TIMER_88_001: [ timer_get_elapsed_ms_no_log shall return the elapsed monotonic time in milliseconds since the timer was started, without logging or allocating. ]*/
+TEST_FUNCTION(timer_get_elapsed_ms_no_log_reads_the_existing_timer)
+{
+    // arrange
+    test_timer_create_success_expectations();
+    TIMER_HANDLE timer = timer_create_new();
+    ASSERT_IS_NOT_NULL(timer);
+    umock_c_reset_all_calls();
+    LARGE_INTEGER stop_time;
+    stop_time.QuadPart = 26;
+    STRICT_EXPECTED_CALL(mocked_QueryPerformanceCounter(IGNORED_ARG))
+        .CopyOutArgumentBuffer_lpPerformanceCount(&stop_time, sizeof(stop_time))
+        .SetReturn(TRUE);
+
+    // act
+    double elapsed_ms = timer_get_elapsed_ms_no_log(timer);
+
+    // assert
+    ASSERT_ARE_EQUAL(double, 2500.0, elapsed_ms);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    // cleanup
+    timer_destroy(timer);
+}
+
+/*Tests_SRS_TIMER_88_002: [ If timer is NULL or the monotonic clock cannot be read, timer_get_elapsed_ms_no_log shall return -1 without logging. ]*/
+TEST_FUNCTION(timer_get_elapsed_ms_no_log_returns_failure_when_clock_read_fails)
+{
+    // arrange
+    test_timer_create_success_expectations();
+    TIMER_HANDLE timer = timer_create_new();
+    ASSERT_IS_NOT_NULL(timer);
+    umock_c_reset_all_calls();
+    STRICT_EXPECTED_CALL(mocked_QueryPerformanceCounter(IGNORED_ARG)).SetReturn(FALSE);
+
+    // act
+    double elapsed_ms = timer_get_elapsed_ms_no_log(timer);
+
+    // assert
+    ASSERT_ARE_EQUAL(double, -1.0, elapsed_ms);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    // cleanup
     timer_destroy(timer);
 }
 

@@ -2,6 +2,7 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 #define wait_on_address           real_wait_on_address
+#define wait_on_address_no_log    real_wait_on_address_no_log
 #define wait_on_address_64        real_wait_on_address_64
 #define wake_by_address_all       real_wake_by_address_all
 #define wake_by_address_all_64    real_wake_by_address_all_64

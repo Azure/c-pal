@@ -11,6 +11,7 @@
 
 ```c
 MOCKABLE_FUNCTION(, bool, wait_on_address, volatile_atomic int32_t*, address, int32_t*, compare_address, uint32_t, timeout_ms);
+MOCKABLE_FUNCTION(, WAIT_ON_ADDRESS_RESULT, wait_on_address_no_log, volatile_atomic int32_t*, address, int32_t, compare_value, uint32_t, timeout_ms);
 MOCKABLE_FUNCTION(, void, wake_by_address_all, volatile_atomic int32_t*, address);
 MOCKABLE_FUNCTION(, void, wake_by_address_single, volatile_atomic int32_t*, address);
 ```
@@ -33,6 +34,14 @@ MOCKABLE_FUNCTION(, bool, wait_on_address, volatile_atomic int32_t*, address, in
 **SRS_SYNC_43_008: [**`wait_on_address` shall wait indefinitely until it is woken up by a call to `wake_by_address_[single/all]` if `timeout_ms` is equal to `UINT32_MAX`**]**
 
 **SRS_SYNC_43_003: [** `wait_on_address` shall wait until another thread in the same process signals at `address` using `wake_by_address_[single/all]` and return `true`. **]**
+
+## wait_on_address_no_log
+
+`wait_on_address_no_log` waits on a 32-bit value without logging or allocating. The caller must recheck `*address` after `WAIT_ON_ADDRESS_OK`; a wakeup does not mean that the value changed.
+
+**SRS_SYNC_88_001: [** `wait_on_address_no_log` shall wait while `*address` equals `compare_value`, with `UINT32_MAX` indicating an indefinite wait. **]**
+
+**SRS_SYNC_88_002: [** `wait_on_address_no_log` shall return `WAIT_ON_ADDRESS_OK` on a wakeup, value mismatch, or interrupted wait, `WAIT_ON_ADDRESS_TIMEOUT` on timeout, and `WAIT_ON_ADDRESS_ERROR` on any other wait error, without logging or allocating. **]**
 
 ## wake_by_address_all
 

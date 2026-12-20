@@ -56,6 +56,23 @@ int timer_start(TIMER_HANDLE timer)
     return result;
 }
 
+static double internal_timer_get_elapsed(TIMER_HANDLE timer)
+{
+    double result;
+    /*Codes_SRS_TIMER_WIN32_88_006: [ timer_get_elapsed shall call QueryPerformanceCounter to get the current time. ]*/
+    LARGE_INTEGER stop_time;
+    if (!QueryPerformanceCounter(&stop_time))
+    {
+        result = -1.0;
+    }
+    else
+    {
+        /*Codes_SRS_TIMER_WIN32_88_007: [ timer_get_elapsed shall compute and return the elapsed time in seconds. ]*/
+        result = (double)(stop_time.QuadPart - timer->startTime.QuadPart) / (double)timer->freq.QuadPart;
+    }
+    return result;
+}
+
 double timer_get_elapsed(TIMER_HANDLE timer)
 {
     double result;
@@ -69,11 +86,11 @@ double timer_get_elapsed(TIMER_HANDLE timer)
     else
     {
         /* Codes_SRS_TIMER_01_007: [ Otherwise timer_get_elapsed shall return the time difference in seconds between the current time and the start time of the timer. ]*/
-        /*Codes_SRS_TIMER_WIN32_88_006: [ timer_get_elapsed shall call QueryPerformanceCounter to get the current time. ]*/
-        LARGE_INTEGER stopTime;
-        (void)QueryPerformanceCounter(&stopTime);
-        /*Codes_SRS_TIMER_WIN32_88_007: [ timer_get_elapsed shall compute and return the elapsed time in seconds. ]*/
-        result = ((double)(stopTime.QuadPart - timer->startTime.QuadPart) / (double)timer->freq.QuadPart);
+        result = internal_timer_get_elapsed(timer);
+        if (result < 0)
+        {
+            LogError("QueryPerformanceCounter failed");
+        }
     }
     return result;
 }
@@ -83,6 +100,14 @@ double timer_get_elapsed_ms(TIMER_HANDLE timer)
     double result = timer_get_elapsed(timer);
     /* Codes_SRS_TIMER_01_009: [ Otherwise timer_get_elapsed_ms shall return the time difference in milliseconds between the current time and the start time of the timer. ]*/
     /*Codes_SRS_TIMER_WIN32_88_008: [ timer_get_elapsed_ms shall return the elapsed time in milliseconds by multiplying the result of timer_get_elapsed by 1000. ]*/
+    return result < 0 ? result : result * 1000;
+}
+
+double timer_get_elapsed_ms_no_log(TIMER_HANDLE timer)
+{
+    /*Codes_SRS_TIMER_88_001: [ timer_get_elapsed_ms_no_log shall return the elapsed monotonic time in milliseconds since the timer was started, without logging or allocating. ]*/
+    /*Codes_SRS_TIMER_88_002: [ If timer is NULL or the monotonic clock cannot be read, timer_get_elapsed_ms_no_log shall return -1 without logging. ]*/
+    double result = timer == NULL ? -1.0 : internal_timer_get_elapsed(timer);
     return result < 0 ? result : result * 1000;
 }
 

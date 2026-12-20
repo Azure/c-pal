@@ -13,6 +13,7 @@ MOCKABLE_FUNCTION(, TIMER_HANDLE, timer_create_new);
 MOCKABLE_FUNCTION(, int, timer_start, TIMER_HANDLE, handle);
 MOCKABLE_FUNCTION(, double, timer_get_elapsed, TIMER_HANDLE, timer);
 MOCKABLE_FUNCTION(, double, timer_get_elapsed_ms, TIMER_HANDLE, timer);
+MOCKABLE_FUNCTION(, double, timer_get_elapsed_ms_no_log, TIMER_HANDLE, timer);
 MOCKABLE_FUNCTION(, void, timer_destroy, TIMER_HANDLE, timer);
 MOCKABLE_FUNCTION(, double, timer_global_get_elapsed_s);
 MOCKABLE_FUNCTION(, double, timer_global_get_elapsed_ms);
@@ -76,6 +77,14 @@ MOCKABLE_FUNCTION(, double, timer_get_elapsed_ms, TIMER_HANDLE, timer);
 **SRS_TIMER_01_008: [** if `timer` is `NULL`, `timer_get_elapsed_ms` shall return -1. **]**
 
 **SRS_TIMER_01_009: [** Otherwise `timer_get_elapsed_ms` shall return the time difference in milliseconds between the current time and the start time of the timer. **]**
+
+### timer_get_elapsed_ms_no_log
+
+`timer_get_elapsed_ms_no_log` reads an existing monotonic timer without logging or allocating. It does not modify the timer. Multiple threads may read the same timer if the caller does not restart or destroy it concurrently.
+
+**SRS_TIMER_88_001: [** `timer_get_elapsed_ms_no_log` shall return the elapsed monotonic time in milliseconds since the timer was started, without logging or allocating. **]**
+
+**SRS_TIMER_88_002: [** If `timer` is `NULL` or the monotonic clock cannot be read, `timer_get_elapsed_ms_no_log` shall return -1 without logging. **]**
 
 ### timer_global_get_elapsed_s
 

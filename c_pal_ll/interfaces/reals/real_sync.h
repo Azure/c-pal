@@ -20,6 +20,7 @@
 #define REGISTER_SYNC_GLOBAL_MOCK_HOOK() \
     MU_FOR_EACH_1(R2, \
         wait_on_address, \
+        wait_on_address_no_log, \
         wait_on_address_64, \
         wake_by_address_all, \
         wake_by_address_all_64, \
@@ -33,6 +34,7 @@ extern "C" {
 
 
 WAIT_ON_ADDRESS_RESULT real_wait_on_address(volatile_atomic int32_t* address, int32_t compare_value, uint32_t timeout_ms);
+WAIT_ON_ADDRESS_RESULT real_wait_on_address_no_log(volatile_atomic int32_t* address, int32_t compare_value, uint32_t timeout_ms);
 WAIT_ON_ADDRESS_RESULT real_wait_on_address_64(volatile_atomic int64_t* address, int64_t compare_value, uint32_t timeout_ms);
 void real_wake_by_address_all(volatile_atomic int32_t* address);
 void real_wake_by_address_all_64(volatile_atomic int64_t* address);

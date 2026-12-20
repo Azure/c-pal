@@ -1,6 +1,7 @@
 // Copyright (C) Microsoft Corporation. All rights reserved.
 
 #include <stdlib.h>
+#include <stdbool.h>
 #include <time.h>
 
 #include "macro_utils/macro_utils.h"
@@ -139,14 +140,17 @@ double timer_get_elapsed(TIMER_HANDLE timer)
     return result;
 }
 
-double timer_get_elapsed_ms(TIMER_HANDLE timer)
+static double internal_timer_get_elapsed_ms(TIMER_HANDLE timer, bool log_errors)
 {
     double result;
     if (timer == NULL)
     {
         /* Codes_SRS_TIMER_01_008: [ if timer is NULL, timer_get_elapsed_ms shall return -1. ]*/
         /* Codes_SRS_TIMER_LINUX_01_011: [ If timer is NULL, timer_get_elapsed_ms shall return -1. ]*/
-        LogError("Invalid arguments: TIMER_HANDLE timer=%p", timer);
+        if (log_errors)
+        {
+            LogError("Invalid arguments: TIMER_HANDLE timer=%p", timer);
+        }
         result = -1.0;
     }
     else
@@ -158,7 +162,10 @@ double timer_get_elapsed_ms(TIMER_HANDLE timer)
         if (clock_gettime(CLOCK_MONOTONIC, &stop_time) < 0)
         {
             /* Codes_SRS_TIMER_LINUX_01_021: [ If any error occurs, timer_get_elapsed_ms shall fail and return -1. ]*/
-            LogError("clock_gettime failed");
+            if (log_errors)
+            {
+                LogError("clock_gettime failed");
+            }
             result = -1.0;
         }
         else
@@ -178,6 +185,18 @@ double timer_get_elapsed_ms(TIMER_HANDLE timer)
         }
     }
     return result;
+}
+
+double timer_get_elapsed_ms(TIMER_HANDLE timer)
+{
+    return internal_timer_get_elapsed_ms(timer, true);
+}
+
+double timer_get_elapsed_ms_no_log(TIMER_HANDLE timer)
+{
+    /*Codes_SRS_TIMER_88_001: [ timer_get_elapsed_ms_no_log shall return the elapsed monotonic time in milliseconds since the timer was started, without logging or allocating. ]*/
+    /*Codes_SRS_TIMER_88_002: [ If timer is NULL or the monotonic clock cannot be read, timer_get_elapsed_ms_no_log shall return -1 without logging. ]*/
+    return internal_timer_get_elapsed_ms(timer, false);
 }
 
 double timer_global_get_elapsed_s(void)
