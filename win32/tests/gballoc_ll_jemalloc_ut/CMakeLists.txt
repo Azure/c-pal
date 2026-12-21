@@ -9,12 +9,13 @@ set(${theseTestsName}_test_files
 
 set(${theseTestsName}_c_files
     gballoc_ll_jemalloc_mocked.c
+    ../../../c_pal_ll/win32/src/interlocked_win32.c
 )
 
 set(${theseTestsName}_h_files
 )
 
-build_test_artifacts(${theseTestsName} "tests/c_pal/common" ADDITIONAL_LIBS pal_interfaces 
+build_test_artifacts(${theseTestsName} "tests/c_pal/common" ADDITIONAL_LIBS pal_interfaces pal_ll_interfaces 
     ENABLE_TEST_FILES_PRECOMPILED_HEADERS "${CMAKE_CURRENT_LIST_DIR}/gballoc_ll_jemalloc_ut_pch.h"
 )
 include_directories($<TARGET_PROPERTY:jemalloc,INTERFACE_INCLUDE_DIRECTORIES>)

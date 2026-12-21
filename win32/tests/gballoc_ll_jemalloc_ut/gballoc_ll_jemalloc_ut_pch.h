@@ -9,12 +9,16 @@
 #include <stdlib.h>
 #include <stddef.h>
 
+#include "windows.h"
+
 #include "macro_utils/macro_utils.h"
 #include "testrunnerswitcher.h"
 
 #include "umock_c/umock_c.h"
 #include "umock_c/umock_c_negative_tests.h"
+#include "umock_c/umocktypes_stdint.h"
 
+#include "c_pal/interlocked.h"
 #include "c_pal/gballoc_ll.h"
 
 #endif // GBALLOC_LL_JEMALLOC_UT_PCH_H

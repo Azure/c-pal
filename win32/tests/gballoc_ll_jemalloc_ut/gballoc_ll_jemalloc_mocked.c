@@ -1,7 +1,14 @@
 // Copyright (c) Microsoft. All rights reserved.
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
+#include "windows.h"
 #include "jemalloc/jemalloc.h"
+
+#define AcquireSRWLockExclusive mock_AcquireSRWLockExclusive
+#define ReleaseSRWLockExclusive mock_ReleaseSRWLockExclusive
+
+void mock_AcquireSRWLockExclusive(PSRWLOCK SRWLock);
+void mock_ReleaseSRWLockExclusive(PSRWLOCK SRWLock);
 
 #define je_malloc mock_je_malloc
 #define je_free mock_je_free
